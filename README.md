@@ -13,9 +13,21 @@ keeps each game's saves backed up.
   GitHub releases, download jobs with SHA-256 checks, zip/tar/7z unpacking,
   save backups, mods. `no_std` + `alloc`; the platform supplies files
   (`disk::Disk`) and carries out the network requests a job asks for.
-- `ui/` (`sexport-ui`): the window, built on Weft (the SexOS toolkit). Library
-  grid, game pages, catalog, downloads, saves, mods. Host tests drive the real
-  UI with no window system.
+- `ui/` (`sexport-ui`): the window, built on Weft (the SexOS toolkit), and the
+  driver. Library grid, game pages, catalog, downloads, saves, mods. The driver
+  does everything between the window and the system the same way on every
+  platform; a platform implements its small `Platform` trait (files, network,
+  starting a game, the system's Open and Save boxes). Host tests drive the real
+  UI and the driver with no window system.
+
+## Mods
+
+Each game has a Mods page. Mods come from Thunderstore (the game's community,
+with dependencies grafted first), from any GitHub project's newest release, or
+from any https address. Sexport records every file a mod puts down, so it can
+switch a mod off (its files get `.off`), back on, update it or prune it without
+touching anything else, and two mods can never own the same file. GameBanana
+and Nexus Mods (with your key in Leeloo Multipass) come next.
 
 Each platform adds a small program around these two crates. The SexOS program
 lives in the SexOS tree (`apps/sexport`), which pins this repository by commit
