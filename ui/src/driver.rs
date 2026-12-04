@@ -543,7 +543,7 @@ impl Driver {
                 let now = p.ticks_ms();
                 self.s.queue.add(Job::new(&g.id, &g.title, &g.repo, now));
                 let mods: Vec<mods::Mod> = self.s.elsewhere.mods_of(&id).cloned().collect();
-                for m in &mods { self.s.queue.add(Job::mod_source(&id, &m.source, now)); }
+                for m in &mods { let mut j = Job::mod_source(&id, &m.source, now); self.rekey_mod(&mut j); self.s.queue.add(j); }
                 p.log(&alloc::format!("[sexport.sync.graft] id={id} mods={}", mods.len()));
                 self.s.say(ui, &alloc::format!("Grafting {} as on your other device{}…", g.title, if mods.is_empty() { String::new() } else { alloc::format!(", with {} mods", mods.len()) }));
                 self.s.jobs_changed(ui, true);
@@ -854,7 +854,17 @@ impl Driver {
         if t.op != cloud::Op::Refresh || !ok { self.s.say(ui, &words); }
     }
 
-    fn queue_mod(&mut self, ui: &mut Ui, j: Job) {
+    /// Gives a new mod job its own key: a running download for another source counts as taken.
+    fn rekey_mod(&self, j: &mut Job) {
+        let Target::Mod { game, source, .. } = &j.target else { return };
+        let (game, source) = (game.clone(), source.clone());
+        let q = &self.s.queue;
+        j.rekey(&self.s.library.mods, &|k| q.jobs.iter().any(|o| !o.is_finished() && o.id == job::mod_job_id(&game, k)
+            && !matches!(&o.target, Target::Mod { source: s, .. } if *s == source)));
+    }
+
+    fn queue_mod(&mut self, ui: &mut Ui, mut j: Job) {
+        self.rekey_mod(&mut j);
         if self.s.queue.busy(&j.id) { return; }
         let title = j.title.clone();
         self.s.queue.add(j);
@@ -871,7 +881,7 @@ impl Driver {
         let jobs: Vec<Job> = order.iter().map(|pkg| Job::mod_package(game, c, pkg, p.ticks_ms())).collect();
         if !missing.is_empty() { self.s.say(ui, &alloc::format!("Thunderstore doesn't list {}, which this mod needs", missing.join(", "))); }
         // Dependencies go in first: the queue works oldest first.
-        for j in jobs { if !self.s.queue.busy(&j.id) { self.s.queue.add(j); } }
+        for mut j in jobs { self.rekey_mod(&mut j); if !self.s.queue.busy(&j.id) { self.s.queue.add(j); } }
         self.s.jobs_changed(ui, true);
     }
 }

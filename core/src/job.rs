@@ -166,6 +166,14 @@ impl Job {
         let u = match &self.target { Target::Mod { source: mods::Source::Url(a), .. } => a.as_str(), _ => u };
         u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("").into()
     }
+    /// Gives a mod job the key its mod has or will have, so a same-named mod from another
+    /// source gets its own job, files and progress (see [`mods::free_key_with`]).
+    pub fn rekey(&mut self, mods: &[mods::Mod], taken: &dyn Fn(&str) -> bool) {
+        let Target::Mod { game, key, source } = &mut self.target else { return };
+        let k = mods::free_key_with(mods, game, key, source, taken);
+        self.id = mod_job_id(game, &k);
+        *key = k;
+    }
     pub fn is_mod(&self) -> bool { matches!(self.target, Target::Mod { .. }) }
     /// The game a job is for.
     pub fn game(&self) -> &str { match &self.target { Target::Game => &self.id, Target::Mod { game, .. } | Target::ModList { game, .. } => game } }
