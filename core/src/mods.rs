@@ -535,7 +535,8 @@ pub fn install(d: &mut dyn Disk, path: &str, name: &str, game: &Game, home: &Hom
         if !home.kinds.is_empty() && !wanted(base) { return Err(alloc::format!("{base} isn't a kind of file this game loads as a mod ({})", home.kinds.join(", "))); }
         moves.push((path.into(), base.into(), d.size(path).unwrap_or(0)));
     }
-    let fail = |d: &mut dyn Disk, e: String| { let _ = disk::remove_tree(d, &stage); Err(e) };
+    let kept = alloc::format!("{stage}.old");
+    let fail = |d: &mut dyn Disk, e: String| { let _ = disk::remove_tree(d, &stage); let _ = disk::remove_tree(d, &kept); Err(e) };
     if moves.is_empty() {
         let what = if home.kinds.is_empty() { "no files".into() } else { alloc::format!("no {} files", home.kinds.join(" or ")) };
         return fail(d, alloc::format!("The mod has {what} in it"));
@@ -544,24 +545,42 @@ pub fn install(d: &mut dyn Disk, path: &str, name: &str, game: &Game, home: &Hom
     for (_, to, _) in &moves {
         if !safe_file(to) { return fail(d, alloc::format!("The mod has a file with a name that can't be used: {to}")); }
         if !names.insert(to.clone()) { return fail(d, alloc::format!("The mod has two files named {to}")); }
-        if others.contains(to) { return fail(d, alloc::format!("Another mod already has {to}: switch that one off or prune it first")); }
+        // A switched-off file keeps its name with `.off`: both spellings are taken.
+        let clash = others.contains(to) || others.contains(&alloc::format!("{to}.off")) || to.strip_suffix(".off").is_some_and(|b| others.contains(b));
+        if clash { return fail(d, alloc::format!("Another mod already has {to}: switch that one off or prune it first")); }
     }
-    if let Some(old) = replacing { remove_files(d, old, home, game); }
+    // The previous version steps aside (not deleted) until the new one is all in place.
+    let mut aside: Vec<(String, String)> = Vec::new();
+    let _ = disk::remove_tree(d, &kept);
+    if let Some(old) = replacing {
+        for (i, f) in old.files.iter().enumerate() {
+            let live = old.path_of(home, game, f);
+            if d.size(&live).is_none() { continue; }
+            let to = disk::join(&kept, &alloc::format!("{i}"));
+            let moved = disk::mkdirs(d, &kept).and_then(|_| d.rename(&live, &to));
+            if let Err(e) = moved { put_back(d, &aside, &[]); return fail(d, e); }
+            aside.push((to, live));
+        }
+    }
     let mut out = Installed::default();
+    let mut placed: Vec<String> = Vec::new();
     for (from, to, size) in moves {
         let dest = disk::join(&folder, &to);
-        if let Err(e) = disk::mkdirs(d, disk::parent(&dest)) { return fail(d, e); }
-        if d.size(&dest).is_some() { let _ = d.remove(&dest); }
-        if let Err(e) = d.rename(&from, &dest) { return fail(d, e); }
+        let r = disk::mkdirs(d, disk::parent(&dest)).and_then(|_| { if d.size(&dest).is_some() { d.remove(&dest)?; } d.rename(&from, &dest) });
+        if let Err(e) = r { put_back(d, &aside, &placed); return fail(d, e); }
+        placed.push(dest);
         out.files.push(to);
         out.bytes += size;
     }
     let _ = disk::remove_tree(d, &stage);
+    let _ = disk::remove_tree(d, &kept);
     Ok(out)
 }
 
-fn remove_files(d: &mut dyn Disk, m: &Mod, home: &Home, game: &Game) {
-    for f in &m.files { let _ = d.remove(&m.path_of(home, game, f)); }
+/// Undoes a failed install: the new files go, the previous version's come back.
+fn put_back(d: &mut dyn Disk, aside: &[(String, String)], placed: &[String]) {
+    for p in placed { let _ = d.remove(p); }
+    for (from, to) in aside { let _ = d.rename(from, to); }
 }
 
 /// Switches a mod on or off by renaming its files. Stops at the first file that
@@ -595,6 +614,15 @@ pub fn prune(d: &mut dyn Disk, m: &Mod, home: &Home, game: &Game) {
     }
 }
 
+/// `key` if no other mod of `game` from another source has it, else `key-2`, `key-3`…
+/// (two address mods both named `mod.zip`, or `a-b/c` and `a/b-c` on GitHub).
+pub fn free_key(mods: &[Mod], game: &str, key: &str, source: &Source) -> String {
+    // A source grafted before keeps its key, numbered or not.
+    if let Some(m) = mods.iter().find(|m| m.game == game && &m.source == source) { return m.key.clone(); }
+    if !mods.iter().any(|m| m.game == game && m.key == key) { return key.into(); }
+    (2..).map(|n| alloc::format!("{key}-{n}")).find(|k| !mods.iter().any(|m| m.game == game && &m.key == k)).unwrap_or_default()
+}
+
 /// Files the other mods of `game` own (all but `except`).
 pub fn owned(mods: &[Mod], game: &str, except: &str) -> BTreeSet<String> {
     mods.iter().filter(|m| m.game == game && m.key != except).flat_map(|m| m.files.iter().cloned()).collect()
@@ -618,6 +646,61 @@ mod tests {
         let mut out = Vec::new();
         b.write(&mut out, &mut sex_archive::no_progress).unwrap();
         out
+    }
+
+    /// A disk whose renames onto a path with `boom` in it fail.
+    struct Boom(MemDisk);
+    impl Disk for Boom {
+        fn read_at(&mut self, p: &str, o: u64, b: &mut [u8]) -> Result<usize, String> { self.0.read_at(p, o, b) }
+        fn write_at(&mut self, p: &str, o: u64, b: &[u8]) -> Result<(), String> { self.0.write_at(p, o, b) }
+        fn create(&mut self, p: &str) -> Result<(), String> { self.0.create(p) }
+        fn mkdir(&mut self, p: &str) -> Result<(), String> { self.0.mkdir(p) }
+        fn remove(&mut self, p: &str) -> Result<(), String> { self.0.remove(p) }
+        fn rename(&mut self, a: &str, b: &str) -> Result<(), String> { if b.contains("boom") { Err("disk said no".into()) } else { self.0.rename(a, b) } }
+        fn list(&mut self, p: &str) -> Result<Vec<crate::disk::Item>, String> { self.0.list(p) }
+        fn size(&mut self, p: &str) -> Option<u64> { self.0.size(p) }
+    }
+
+    fn a_mod(key: &str, source: Source, files: &[&str], enabled: bool) -> Mod {
+        Mod { game: "zelda64recomp".into(), key: key.into(), title: key.into(), version: "1".into(), source, files: files.iter().map(|f| f.to_string()).collect(),
+            enabled, sha256: String::new(), checked: Checked::Unchecked, size: 0, added_ms: 0, needs: Vec::new() }
+    }
+
+    #[test]
+    fn same_named_mods_from_other_sources_get_their_own_keys() {
+        let a = Source::Url("https://a.example/mod.zip".into());
+        let b = Source::Url("https://b.example/mod.zip".into());
+        let mods = alloc::vec![a_mod("mod", a.clone(), &["x.nrm"], true)];
+        assert_eq!(key_for(&b), "mod");
+        assert_eq!(free_key(&mods, "zelda64recomp", "mod", &b), "mod-2");
+        assert_eq!(free_key(&mods, "zelda64recomp", "mod", &a), "mod", "an update keeps its key");
+        let mut more = mods.clone();
+        more.push(a_mod("mod-2", b.clone(), &["y.nrm"], true));
+        assert_eq!(free_key(&more, "zelda64recomp", "mod", &b), "mod-2");
+        assert_eq!(free_key(&more, "otherGame", "mod", &b), "mod");
+    }
+
+    #[test]
+    fn a_failed_update_keeps_the_old_version_and_off_names_are_taken() {
+        let g = zelda();
+        let h = home(&g.id);
+        let mut d = Boom(MemDisk::new());
+        let folder = crate::disk::join(&g.folder(), h.folder);
+        crate::disk::mkdirs(&mut d, &folder).unwrap();
+        crate::disk::mkdirs(&mut d, library::DOWNLOADS).unwrap();
+        crate::disk::write_all(&mut d, &crate::disk::join(&folder, "a.nrm"), b"OLD").unwrap();
+        let old = a_mod("m", Source::GitHub("o/m".into()), &["a.nrm"], true);
+        let part = "/data/sexport/downloads/m.part";
+        crate::disk::write_all(&mut d, part, &zip(&[("a.nrm", b"NEW"), ("boom.nrm", b"B")])).unwrap();
+        let r = install(&mut d, part, "m.zip", &g, &h, "m", &BTreeSet::new(), Some(&old));
+        assert!(r.is_err());
+        assert_eq!(crate::disk::read_all(&mut d, &crate::disk::join(&folder, "a.nrm"), 64).unwrap(), b"OLD");
+        assert!(d.size(&crate::disk::join(&folder, "boom.nrm")).is_none());
+        // Another mod's switched-off file still owns its name.
+        let others: BTreeSet<String> = ["c.nrm.off".to_string()].into_iter().collect();
+        crate::disk::write_all(&mut d, part, &zip(&[("c.nrm", b"C")])).unwrap();
+        let e = install(&mut d, part, "n.zip", &g, &h, "n", &others, None).unwrap_err();
+        assert!(e.contains("Another mod already has c.nrm"), "{e}");
     }
 
     const LIST: &str = r#"[
