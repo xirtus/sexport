@@ -15,6 +15,7 @@ pub mod disk;
 pub mod job;
 pub mod json;
 pub mod library;
+pub mod mods;
 pub mod release;
 pub mod saves;
 pub mod unpack;

@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::library::Checked;
+use crate::mods::{self, Package};
 use crate::release::{self, Choice, Release};
 use crate::verify::{self, Hash, Hasher};
 
@@ -40,6 +41,23 @@ pub enum Want {
     Nothing,
 }
 
+/// What a job brings in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A game (the job's id is the game's id).
+    Game,
+    /// A mod of `game`, kept under `key`.
+    Mod { game: String, key: String, source: mods::Source },
+    /// The list of a Thunderstore community's mods for `game`; the list ends up in
+    /// [`Job::packages`] and nothing is downloaded.
+    ModList { game: String, community: String },
+}
+
+/// The job id of a mod: never a game's id, which has no `~`.
+pub fn mod_job_id(game: &str, key: &str) -> String { alloc::format!("{game}~{key}") }
+/// The job id of a game's mod list.
+pub fn list_job_id(game: &str) -> String { alloc::format!("{game}~mods") }
+
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: String,
@@ -63,13 +81,85 @@ pub struct Job {
     /// job with `up_to_date` instead of downloading.
     pub installed: Option<String>,
     pub up_to_date: bool,
+    pub target: Target,
+    /// A Thunderstore mod's version, known before the download (it has no release).
+    pub tag: String,
+    /// A mod list job's packages, once fetched.
+    pub packages: Option<Vec<Package>>,
+    /// A Thunderstore download's address, for Try Again (redirects change `url`).
+    start: String,
 }
 
 impl Job {
     pub fn new(id: &str, title: &str, repo: &str, now_ms: u64) -> Job {
         Job { id: id.into(), title: title.into(), repo: repo.into(), step: Step::Release, release: None, asset: None, expected: None,
-            checked: Checked::Unchecked, got: 0, total: 0, sha256: None, url: release::latest_url(repo), redirects: 0, hasher: Hasher::new(), started_ms: now_ms, installed: None, up_to_date: false }
+            checked: Checked::Unchecked, got: 0, total: 0, sha256: None, url: release::latest_url(repo), redirects: 0, hasher: Hasher::new(), started_ms: now_ms, installed: None, up_to_date: false,
+            target: Target::Game, tag: String::new(), packages: None, start: String::new() }
     }
+    /// Fetches the mods a Thunderstore community offers for `game`.
+    pub fn mod_list(game: &str, community: &str, now_ms: u64) -> Job {
+        let mut j = Job::new(&list_job_id(game), "Mods", "", now_ms);
+        j.url = mods::thunderstore_list_url(community);
+        j.target = Target::ModList { game: game.into(), community: community.into() };
+        j
+    }
+    /// Downloads a Thunderstore package for `game`. Thunderstore lists no checksum, so
+    /// only the secure connection vouches for it (as the person is told).
+    pub fn mod_package(game: &str, community: &str, p: &Package, now_ms: u64) -> Job {
+        let source = mods::Source::Thunderstore { community: community.into(), package: p.full_name.clone() };
+        let key = mods::key_for(&source);
+        let mut j = Job::new(&mod_job_id(game, &key), &p.title(), "", now_ms);
+        j.url = p.download_url.clone();
+        j.start = p.download_url.clone();
+        j.tag = p.version.clone();
+        j.target = Target::Mod { game: game.into(), key, source };
+        j.step = Step::File;
+        j
+    }
+    /// A mod from the newest release of GitHub `repo`.
+    pub fn mod_github(game: &str, repo: &str, now_ms: u64) -> Job {
+        let source = mods::Source::GitHub(repo.into());
+        let key = mods::key_for(&source);
+        let mut j = Job::new(&mod_job_id(game, &key), repo.rsplit('/').next().unwrap_or(repo), repo, now_ms);
+        j.target = Target::Mod { game: game.into(), key, source };
+        j
+    }
+    /// A mod from a plain https address.
+    pub fn mod_url(game: &str, url: &str, now_ms: u64) -> Job {
+        let source = mods::Source::Url(url.into());
+        let key = mods::key_for(&source);
+        let mut j = Job::new(&mod_job_id(game, &key), &key, "", now_ms);
+        j.url = url.into();
+        j.target = Target::Mod { game: game.into(), key, source };
+        j.step = Step::File;
+        j
+    }
+    /// The same job again, from the start (Try Again).
+    pub fn again(&self, now_ms: u64) -> Job {
+        match &self.target {
+            Target::Game => match &self.installed { Some(v) => Job::update(&self.id, &self.title, &self.repo, v, now_ms), None => Job::new(&self.id, &self.title, &self.repo, now_ms) },
+            Target::ModList { game, community } => Job::mod_list(game, community, now_ms),
+            Target::Mod { game, source: mods::Source::GitHub(repo), .. } => Job::mod_github(game, repo, now_ms),
+            Target::Mod { game, source: mods::Source::Url(u), .. } => Job::mod_url(game, u, now_ms),
+            Target::Mod { source: mods::Source::Thunderstore { .. }, .. } => {
+                let mut j = self.clone();
+                j.url = self.start.clone();
+                j.step = Step::File; j.got = 0; j.total = 0; j.sha256 = None; j.redirects = 0; j.hasher = Hasher::new(); j.started_ms = now_ms;
+                j
+            }
+        }
+    }
+    /// The file name the download's address ends with (`mod.zip` from `…/mod.zip?x=1`).
+    pub fn url_name(&self) -> String {
+        let u = if self.start.is_empty() { self.url.as_str() } else { self.start.as_str() };
+        let u = match &self.target { Target::Mod { source: mods::Source::Url(a), .. } => a.as_str(), _ => u };
+        u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("").into()
+    }
+    pub fn is_mod(&self) -> bool { matches!(self.target, Target::Mod { .. }) }
+    /// The game a job is for.
+    pub fn game(&self) -> &str { match &self.target { Target::Game => &self.id, Target::Mod { game, .. } | Target::ModList { game, .. } => game } }
+    /// The most a whole reply may be.
+    pub fn fetch_max(&self) -> usize { if matches!(self.target, Target::ModList { .. }) { mods::LIST_MAX } else { API_MAX } }
     /// An update check for a game grafted at `version`.
     pub fn update(id: &str, title: &str, repo: &str, version: &str, now_ms: u64) -> Job {
         let mut j = Job::new(id, title, repo, now_ms);
@@ -79,7 +169,7 @@ impl Job {
     pub fn is_finished(&self) -> bool { matches!(self.step, Step::Done | Step::Failed(_) | Step::Cancelled) }
     pub fn asset_name(&self) -> &str { self.asset_ref().map_or("", |a| a.name.as_str()) }
     fn asset_ref(&self) -> Option<&release::Asset> { self.release.as_ref()?.assets.get(self.asset?.0) }
-    pub fn version(&self) -> &str { self.release.as_ref().map_or("", |r| r.tag.as_str()) }
+    pub fn version(&self) -> &str { self.release.as_ref().map_or(self.tag.as_str(), |r| r.tag.as_str()) }
 
     pub fn want(&self) -> Want {
         match self.step {
@@ -106,6 +196,13 @@ impl Job {
     /// A whole reply for a [`Want::Fetch`].
     pub fn fetched(&mut self, status: u16, body: &[u8]) {
         match self.step {
+            Step::Release if matches!(self.target, Target::ModList { .. }) => {
+                if status != 200 { return self.fail(alloc::format!("Thunderstore answered {status}")); }
+                match mods::parse_packages(&String::from_utf8_lossy(body)) {
+                    Ok(list) => { self.packages = Some(list); self.step = Step::Done; }
+                    Err(e) => self.fail(e),
+                }
+            }
             Step::Release => {
                 let text = String::from_utf8_lossy(body);
                 let r = match release::parse_release(&text) {
@@ -118,8 +215,17 @@ impl Job {
                     self.step = Step::Done;
                     return;
                 }
-                let Some((i, c)) = release::pick(&r) else {
-                    return self.fail(alloc::format!("Release {} has no build for this machine (no SexOS or x86-64 Linux file)", r.tag));
+                let picked = match &self.target {
+                    Target::Mod { game, .. } => mods::pick_asset(&r, &mods::home(game)).map(|i| {
+                        // A mod's file runs nowhere by itself: only how it is packed matters.
+                        let packing = release::classify(&r.assets[i].name).map_or(release::Packing::Plain, |c| c.packing);
+                        (i, Choice { build: release::Build::Linux, packing, score: 0 })
+                    }),
+                    _ => release::pick(&r),
+                };
+                let Some((i, c)) = picked else {
+                    return self.fail(if self.is_mod() { alloc::format!("Release {} has no mod file in it", r.tag) }
+                        else { alloc::format!("Release {} has no build for this machine (no SexOS or x86-64 Linux file)", r.tag) });
                 };
                 let a = &r.assets[i];
                 self.total = a.size;
@@ -182,12 +288,14 @@ impl Job {
     /// `12.5 MB of 40 MB`, `Checking…`.
     pub fn words(&self) -> String {
         match &self.step {
+            Step::Release if matches!(self.target, Target::ModList { .. }) => "Asking Thunderstore for its mods…".into(),
             Step::Release => "Asking GitHub for the newest release…".into(),
             Step::Sums => "Fetching the checksum…".into(),
             Step::File if self.total > 0 => alloc::format!("{} of {}", crate::library::size(self.got), crate::library::size(self.total)),
             Step::File => alloc::format!("{} downloaded", crate::library::size(self.got)),
             Step::Unpack => "Unpacking…".into(),
             Step::Done if self.up_to_date => alloc::format!("Up to date ({})", self.version()),
+            Step::Done if matches!(self.target, Target::ModList { .. }) => alloc::format!("{} mods", self.packages.as_ref().map_or(0, Vec::len)),
             Step::Done => alloc::format!("Grafted {}", self.version()),
             Step::Failed(e) => e.clone(),
             Step::Cancelled => "Cancelled".into(),

@@ -93,7 +93,7 @@ impl Game {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Library { pub games: Vec<Game> }
+pub struct Library { pub games: Vec<Game>, pub mods: Vec<crate::mods::Mod> }
 
 /// Keeps a value on one line.
 fn clean(v: &str) -> String { v.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect() }
@@ -108,7 +108,16 @@ impl Library {
             None => self.games.push(g),
         }
     }
-    pub fn remove(&mut self, id: &str) -> Option<Game> { let i = self.games.iter().position(|g| g.id == id)?; Some(self.games.remove(i)) }
+    /// Takes the game out, and its mods with it.
+    pub fn remove(&mut self, id: &str) -> Option<Game> { let i = self.games.iter().position(|g| g.id == id)?; self.mods.retain(|m| m.game != id); Some(self.games.remove(i)) }
+    /// The game's mods, in the order they were added.
+    pub fn mods_of<'a>(&'a self, game: &'a str) -> impl Iterator<Item = &'a crate::mods::Mod> + 'a { self.mods.iter().filter(move |m| m.game == game) }
+    pub fn mod_mut(&mut self, game: &str, key: &str) -> Option<&mut crate::mods::Mod> { self.mods.iter_mut().find(|m| m.game == game && m.key == key) }
+    /// Adds the mod or replaces the one with its key, keeping whether it was switched on.
+    pub fn put_mod(&mut self, m: crate::mods::Mod) {
+        match self.mods.iter_mut().find(|o| o.game == m.game && o.key == m.key) { Some(o) => *o = m, None => self.mods.push(m) }
+    }
+    pub fn remove_mod(&mut self, game: &str, key: &str) -> Option<crate::mods::Mod> { let i = self.mods.iter().position(|m| m.game == game && m.key == key)?; Some(self.mods.remove(i)) }
     /// Games in the order the library shows them: favourites, then last played, then by title.
     pub fn sorted(&self) -> Vec<&Game> {
         let mut v: Vec<&Game> = self.games.iter().collect();
@@ -117,7 +126,7 @@ impl Library {
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = String::from("# Sexport library. One [game] per grafted game.\n");
+        let mut s = String::from("# Sexport library. One [game] per grafted game, one [mod] per mod.\n");
         for g in &self.games {
             let lines: [(&str, String); 17] = [
                 ("id", g.id.clone()), ("title", g.title.clone()), ("repo", g.repo.clone()), ("system", g.system.clone()),
@@ -131,6 +140,7 @@ impl Library {
             s.push_str("\n[game]\n");
             for (k, v) in lines.iter().filter(|(k, _)| *k != "end") { s.push_str(k); s.push('='); s.push_str(&clean(v)); s.push('\n'); }
         }
+        s.push_str(&crate::mods::to_text(&self.mods));
         s
     }
 
@@ -142,7 +152,7 @@ impl Library {
             runs: Runs::Crossdress, program: String::new(), saves: "saves".into(), sha256: String::new(), checked: Checked::Unchecked, size: 0,
             added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false };
         for line in text.lines().map(str::trim) {
-            if line == "[game]" { if let Some(g) = cur.take() { games.push(g); } cur = Some(blank()); continue; }
+            if line.starts_with('[') { if let Some(g) = cur.take() { games.push(g); } if line == "[game]" { cur = Some(blank()); } continue; }
             let (Some(g), Some((k, v))) = (cur.as_mut(), line.split_once('=')) else { continue };
             let n = || v.parse::<u64>().unwrap_or(0);
             match k {
@@ -159,7 +169,9 @@ impl Library {
         // An id names a folder: only plain names, never a path.
         games.retain(|g| !g.id.is_empty() && g.id.len() <= 64 && g.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
         games.retain(|g| !g.saves.split('/').any(|p| p == ".."));
-        Library { games }
+        let mut mods = crate::mods::parse(text);
+        mods.retain(|m| games.iter().any(|g| g.id == m.game));
+        Library { games, mods }
     }
 }
 

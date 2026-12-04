@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! What Sexport does between the window and the system, the same on every platform:
+//! moving downloads along, unpacking, grafting mods, backups, play time. A platform
+//! (SexOS's `apps/sexport`, later the desktop programs) implements [`Platform`] —
+//! files, the network, starting a game, the system's Open and Save boxes — and runs
+//! its event loop around [`Driver`].
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use weft::Ui;
+
+use crate::app::{Do, Page, Sexport};
+use crate::disk::{self, Disk};
+use crate::job::{self, Job, Step, Target, Want};
+use crate::library::{self, Game, Runs};
+use crate::release::Build;
+use crate::{mods, saves, unpack, verify};
+
+/// One piece of news from a network exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetEvent {
+    /// Nothing new yet.
+    Pending,
+    /// The reply's status line and headers. `location` only on a redirect.
+    Head { status: u16, location: Option<String>, length: Option<u64> },
+    /// The next bytes of the body.
+    Bytes(Vec<u8>),
+    /// The body is complete.
+    End,
+    Failed(String),
+}
+
+/// What became of a game that was started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameEvent { Started, Refused(String), Ended }
+
+/// What Sexport needs from the system it runs on.
+pub trait Platform {
+    /// Sexport's own folder, at [`library::ROOT`].
+    fn disk(&mut self) -> &mut dyn Disk;
+    /// Milliseconds since some fixed moment, for play time and speed.
+    fn ticks_ms(&self) -> u64;
+    /// Milliseconds since 1970 (UTC), for dates; 0 when unknown.
+    fn civil_ms(&self) -> u64;
+    /// A line for the system log (gates read these).
+    fn log(&mut self, line: &str);
+    /// Starts a GET of `url`. `api`: a JSON API (GitHub's headers go with it).
+    /// At most `max` body bytes. One exchange at a time.
+    fn net_start(&mut self, url: &str, api: bool, max: usize) -> Result<(), String>;
+    fn net_poll(&mut self) -> NetEvent;
+    fn net_cancel(&mut self);
+    /// True when the exchange has had nothing for a while: let the window have a turn.
+    fn net_quiet(&self) -> bool;
+    /// Starts `g` (whose program is at `path`, or a system program by name).
+    fn launch(&mut self, g: &Game, path: &str) -> Result<(), String>;
+    fn game_event(&mut self) -> Option<GameEvent>;
+    /// The system's Open box: copies the picked file to `to` (at most `max` bytes).
+    /// Ok(false) when the person cancelled.
+    fn import(&mut self, to: &str, max: u64) -> Result<bool, String>;
+    /// The system's Save box: copies `from` where the person picks, offering `name`.
+    fn export(&mut self, from: &str, name: &str) -> Result<bool, String>;
+    /// Shows a folder in the file manager; false if it couldn't.
+    fn show_folder(&mut self, path: &str) -> bool;
+    /// Decodes a picture: (width, height, 0xAARRGGBB pixels).
+    fn decode_image(&mut self, bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)>;
+}
+
+enum Net { Idle, Fetch { status: u16, body: Vec<u8> }, Download { part: String, head: bool } }
+
+struct Playing { id: String, since: u64, started: bool }
+
+pub struct Driver {
+    pub s: Sexport,
+    net: Net,
+    playing: Option<Playing>,
+    last_words: String,
+    last_tick: u64,
+}
+
+/// Where a job's download is kept while it comes in.
+pub fn part_of(id: &str) -> String { disk::join(library::DOWNLOADS, &alloc::format!("{id}.part")) }
+
+impl Driver {
+    /// Reads the library, clears cut-off downloads and builds the window.
+    pub fn start(ui: &mut Ui, p: &mut dyn Platform) -> Driver {
+        let d = p.disk();
+        let _ = disk::mkdirs(d, library::ROOT);
+        for f in [library::GAMES, library::DOWNLOADS, library::BACKUPS, library::COVERS] { let _ = d.mkdir(f); }
+        let text = disk::read_all(d, library::LIBRARY, 4 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let lib = crate::with_system_games(library::Library::parse(&text));
+        // A download cut off by a reboot starts again from the beginning.
+        if let Ok(items) = d.list(library::DOWNLOADS) { for i in items { let _ = disk::remove_tree(d, &disk::join(library::DOWNLOADS, &i.name)); } }
+        let s = Sexport::build(ui, lib);
+        let mut dr = Driver { s, net: Net::Idle, playing: None, last_words: String::new(), last_tick: 0 };
+        let ids: Vec<String> = dr.s.library.games.iter().map(|g| g.id.clone()).collect();
+        for id in ids { dr.load_cover(ui, p, &id); }
+        dr
+    }
+
+    /// Something is downloading: the loop should come back soon.
+    pub fn busy(&self) -> bool { self.s.queue.active().is_some() }
+    pub fn playing(&self) -> bool { self.playing.is_some() }
+    /// The active job waits to be unpacked: present the window ("Unpacking…") first,
+    /// then call [`Driver::unpack`].
+    pub fn wants_unpack(&self) -> bool { self.s.queue.active().is_some_and(|j| j.step == Step::Unpack) }
+
+    pub fn save_library(&mut self, p: &mut dyn Platform) {
+        let text = self.s.library.to_text();
+        if let Err(e) = disk::write_all(p.disk(), library::LIBRARY, text.as_bytes()) { p.log(&alloc::format!("[sexport.save.failed] {e}")); }
+    }
+
+    /// One turn of the loop: the downloads move on (a few network steps at most, so the
+    /// window stays quick) and the running game's news comes in.
+    pub fn tick(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
+        if self.busy() && !self.wants_unpack() {
+            let stepped = self.pump(p);
+            self.after_step(ui, p, stepped);
+        }
+        self.watch_game(ui, p);
+    }
+
+    fn after_step(&mut self, ui: &mut Ui, p: &mut dyn Platform, stepped: bool) {
+        self.collect_lists(ui);
+        let finished = self.s.queue.active().is_none();
+        let now = p.ticks_ms();
+        let words = self.s.queue.jobs.first().map(|j| j.words()).unwrap_or_default();
+        // A new step rebuilds the page; bytes only move the bars, a few times a second.
+        if stepped && (finished || self.last_words.split(' ').next() != words.split(' ').next()) {
+            self.s.jobs_changed(ui, true);
+            if finished {
+                if let Some(j) = self.s.queue.jobs.first() { let msg = alloc::format!("{}: {}", j.title, j.words()); self.s.say(ui, &msg); }
+            }
+        } else if now.saturating_sub(self.last_tick) >= 250 {
+            self.last_tick = now;
+            self.s.jobs_changed(ui, false);
+        }
+        self.last_words = words;
+    }
+
+    /// Finished mod lists move to the window; their jobs leave the queue.
+    fn collect_lists(&mut self, ui: &mut Ui) {
+        let mut got = false;
+        for j in self.s.queue.jobs.iter_mut() {
+            if let (Target::ModList { game, .. }, Step::Done, Some(list)) = (&j.target, &j.step, j.packages.take()) { self.s.mod_lists.insert(game.clone(), list); got = true; }
+        }
+        if got {
+            self.s.queue.jobs.retain(|j| !(matches!(j.target, Target::ModList { .. }) && j.step == Step::Done));
+            if matches!(self.s.page, Page::Mods(_)) { self.s.refresh(ui); }
+        }
+    }
+
+    fn job(&mut self) -> Option<&mut Job> { self.s.queue.active_mut() }
+
+    fn pump(&mut self, p: &mut dyn Platform) -> bool {
+        let before = self.job_state();
+        let budget = p.ticks_ms() + 8;
+        loop {
+            match core::mem::replace(&mut self.net, Net::Idle) {
+                Net::Idle => {
+                    let Some(want) = self.job().map(|j| j.want()) else { break };
+                    match want {
+                        Want::Fetch(url) => {
+                            let max = self.job().map_or(job::API_MAX, |j| j.fetch_max());
+                            match p.net_start(&url, true, max) { Ok(()) => self.net = Net::Fetch { status: 0, body: Vec::new() }, Err(e) => { self.fail(p, e); break; } }
+                        }
+                        Want::Download { url, max } => {
+                            let part = part_of(&self.job().map(|j| j.id.clone()).unwrap_or_default());
+                            let made = disk::mkdirs(p.disk(), library::DOWNLOADS).and_then(|_| p.disk().create(&part));
+                            if let Err(e) = made { self.fail(p, e); break; }
+                            match p.net_start(&url, false, max as usize + 4096) { Ok(()) => self.net = Net::Download { part, head: false }, Err(e) => { self.fail(p, e); break; } }
+                        }
+                        Want::Unpack | Want::Nothing => break,
+                    }
+                }
+                Net::Fetch { mut status, mut body } => match p.net_poll() {
+                    NetEvent::Pending => { self.net = Net::Fetch { status, body }; if p.net_quiet() { break; } }
+                    NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); if let Some(j) = self.job() { j.redirect(&l); } }
+                    NetEvent::Head { status: s, .. } => { status = s; self.net = Net::Fetch { status, body }; }
+                    NetEvent::Bytes(b) => {
+                        let max = self.job().map_or(job::API_MAX, |j| j.fetch_max());
+                        if body.len() + b.len() > max { p.net_cancel(); self.fail(p, "The reply was larger than expected".into()); }
+                        else { body.extend_from_slice(&b); self.net = Net::Fetch { status, body }; }
+                    }
+                    NetEvent::End => { if let Some(j) = self.job() { j.fetched(status, &body); } }
+                    NetEvent::Failed(e) => self.fail(p, e),
+                },
+                Net::Download { part, head } => match p.net_poll() {
+                    NetEvent::Pending => { self.net = Net::Download { part, head }; if p.net_quiet() { break; } }
+                    NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); if let Some(j) = self.job() { j.redirect(&l); } }
+                    NetEvent::Head { status, length, .. } => {
+                        if self.job().is_some_and(|j| j.head(status, length)) { self.net = Net::Download { part, head: true }; }
+                        else { p.net_cancel(); let _ = p.disk().remove(&part); break; }
+                    }
+                    NetEvent::Bytes(b) if head => { if self.write_piece(p, &part, &b) { self.net = Net::Download { part, head }; } else { p.net_cancel(); break; } }
+                    NetEvent::Bytes(_) => { p.net_cancel(); self.fail(p, "The download sent its file before its head".into()); let _ = p.disk().remove(&part); }
+                    NetEvent::End => {
+                        if let Some(j) = self.job() { j.downloaded(); }
+                        if matches!(self.job().map(|j| j.step.clone()), None | Some(Step::Failed(_))) { let _ = p.disk().remove(&part); }
+                    }
+                    NetEvent::Failed(e) => { self.fail(p, e); let _ = p.disk().remove(&part); break; }
+                },
+            }
+            if p.ticks_ms() >= budget { break; }
+        }
+        let after = self.job_state();
+        if let (Some(j), true) = (self.s.queue.active().or(self.s.queue.jobs.first()), after != before) {
+            p.log(&alloc::format!("[sexport.graft] id={} step={:?} words={}", j.id, j.step, j.words()));
+        }
+        after != before
+    }
+
+    /// The active job's step and words, to see whether anything changed.
+    fn job_state(&self) -> (Option<String>, String) {
+        match self.s.queue.active().or(self.s.queue.jobs.first()) {
+            Some(j) => (Some(alloc::format!("{}:{:?}", j.id, j.step)), j.words()),
+            None => (None, String::new()),
+        }
+    }
+
+    fn write_piece(&mut self, p: &mut dyn Platform, part: &str, bytes: &[u8]) -> bool {
+        if bytes.is_empty() { return true; }
+        let Some(at) = self.job().map(|j| j.got) else { return false };
+        if let Err(e) = p.disk().write_at(part, at, bytes) { self.fail(p, e); let _ = p.disk().remove(part); return false; }
+        if let Some(j) = self.job() { j.bytes(bytes); }
+        true
+    }
+
+    fn fail(&mut self, p: &mut dyn Platform, why: String) {
+        if let Some(j) = self.job() { j.fail(why); }
+        if !matches!(core::mem::replace(&mut self.net, Net::Idle), Net::Idle) { p.net_cancel(); }
+    }
+
+    /// The download checked out: unpack it into the game's folder (or put a mod's
+    /// files in its mods folder) and add it to the library.
+    pub fn unpack(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
+        let Some(j) = self.job().cloned() else { return };
+        if j.step != Step::Unpack { return; }
+        match &j.target {
+            Target::Mod { game, key, source } => self.graft_mod(p, &j, game, key, source),
+            Target::Game => self.unpack_game(ui, p, &j),
+            Target::ModList { .. } => {}
+        }
+        self.after_step(ui, p, true);
+    }
+
+    fn unpack_game(&mut self, ui: &mut Ui, p: &mut dyn Platform, j: &Job) {
+        let Some((i, choice)) = j.asset else { return };
+        let name = j.release.as_ref().map(|r| r.assets[i].name.clone()).unwrap_or_default();
+        let part = part_of(&j.id);
+        let dest = disk::join(library::GAMES, &j.id);
+        // An update: back the saves up first; the new files go over the old ones.
+        if let Some(old) = self.s.library.get(&j.id).cloned() {
+            if let Err(e) = self.backup(ui, p, &old, false) {
+                let _ = p.disk().remove(&part);
+                if let Some(j) = self.job() { j.fail(alloc::format!("The saves couldn't be backed up, so the update stopped: {e}")); }
+                return;
+            }
+        }
+        let res = if choice.packing.is_archive() { unpack::unpack(p.disk(), &part, &name, &dest, &mut |_, _| true) } else { unpack::place(p.disk(), &part, &name, &dest) };
+        let _ = p.disk().remove(&part);
+        let u = match res { Ok(u) => u, Err(e) => { if let Some(j) = self.job() { j.unpacked(Err(e)); } return; } };
+        let Some(program) = u.program.clone() else {
+            if let Some(j) = self.job() { j.unpacked(Err("The release has no program in it".into())); }
+            return;
+        };
+        let port = crate::catalog::find(&j.id);
+        let g = Game {
+            id: j.id.clone(), title: u.title.clone().filter(|_| port.is_none()).unwrap_or(j.title.clone()), repo: j.repo.clone(),
+            system: port.map_or(String::new(), |p| p.system.into()), version: j.version().into(), asset: name,
+            runs: if choice.build == Build::SexOs { Runs::Here } else { Runs::Crossdress }, program, saves: u.saves.clone().unwrap_or("saves".into()),
+            sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: u.bytes, added_ms: p.civil_ms(), played_ms: 0, last_played_ms: 0, favourite: false,
+        };
+        let _ = disk::mkdirs(p.disk(), &g.saves_folder());
+        self.s.library.put(g);
+        self.save_library(p);
+        if let Some(j) = self.job() { j.unpacked(Ok(())); }
+    }
+
+    fn graft_mod(&mut self, p: &mut dyn Platform, j: &Job, game: &str, key: &str, source: &mods::Source) {
+        let part = part_of(&j.id);
+        let Some(g) = self.s.library.get(game).cloned() else {
+            let _ = p.disk().remove(&part);
+            if let Some(j) = self.job() { j.unpacked(Err("The game isn't in the library any more".into())); }
+            return;
+        };
+        let home = mods::home(game);
+        // The file's name says how it is packed: a release asset's, or the address's last part.
+        let name = match (&j.release, j.asset) {
+            (Some(r), Some((i, _))) => r.assets[i].name.clone(),
+            _ => match source {
+                mods::Source::Thunderstore { package, .. } => alloc::format!("{package}.zip"),
+                _ => j.url_name(),
+            },
+        };
+        let old = self.s.library.mods_of(game).find(|m| m.key == key).cloned();
+        let others = mods::owned(&self.s.library.mods, game, key);
+        let res = mods::install(p.disk(), &part, &name, &g, &home, key, &others, old.as_ref());
+        let _ = p.disk().remove(&part);
+        match res {
+            Ok(got) => {
+                let needs = match (source, self.s.mod_lists.get(game)) {
+                    (mods::Source::Thunderstore { package, .. }, Some(list)) => list.iter().find(|p| &p.full_name == package).map(|p| p.deps.clone()).unwrap_or_default(),
+                    _ => old.as_ref().map(|m| m.needs.clone()).unwrap_or_default(),
+                };
+                let title = match source {
+                    mods::Source::Thunderstore { .. } => j.title.clone(),
+                    _ => old.as_ref().map(|m| m.title.clone()).unwrap_or(j.title.clone()),
+                };
+                let m = mods::Mod {
+                    game: game.into(), key: key.into(), title, version: j.version().into(), source: source.clone(), files: got.files, enabled: true,
+                    sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: got.bytes, added_ms: p.civil_ms(), needs,
+                };
+                p.log(&alloc::format!("[sexport.mod] game={game} key={key} files={}", m.files.len()));
+                self.s.library.put_mod(m);
+                self.save_library(p);
+                if let Some(j) = self.job() { j.unpacked(Ok(())); }
+            }
+            Err(e) => { if let Some(j) = self.job() { j.unpacked(Err(e)); } }
+        }
+    }
+
+    /// Backs the game's saves up. Callers about to delete or replace them stop
+    /// unless this is Ok: the saves are never removed without a backup.
+    fn backup(&mut self, ui: &mut Ui, p: &mut dyn Platform, g: &Game, say: bool) -> Result<(), String> {
+        let now = p.civil_ms();
+        let zip = disk::join(&g.backups_folder(), &saves::name_for(&g.id, now));
+        let r = saves::backup(p.disk(), &g.saves_folder(), &zip, (now / 1000) as i64);
+        match &r {
+            Ok(0) => if say { self.s.say(ui, "No saves to back up yet") },
+            Ok(n) => { p.log(&alloc::format!("[sexport.backup] id={} files={}", g.id, n)); if say { self.s.say(ui, &alloc::format!("Backed up {n} save files")); } }
+            Err(e) => { p.log(&alloc::format!("[sexport.backup.failed] id={}", g.id)); self.s.say(ui, &alloc::format!("Backup failed: {e}")); }
+        }
+        self.list_backups(ui, p, &g.id);
+        r.map(|_| ())
+    }
+
+    fn list_backups(&mut self, ui: &mut Ui, p: &mut dyn Platform, id: &str) {
+        let Some(g) = self.s.library.get(id).cloned() else { return };
+        let list = saves::list(p.disk(), &g.backups_folder());
+        self.s.set_backups(ui, list);
+    }
+
+    fn play(&mut self, ui: &mut Ui, p: &mut dyn Platform, id: &str) {
+        let Some(g) = self.s.library.get(id).cloned() else { return };
+        if g.runs != Runs::Here { return; }
+        let path = if g.is_system() { g.program.clone() } else { disk::join(&g.folder(), &g.program) };
+        let r = p.launch(&g, &path);
+        p.log(&alloc::format!("[sexport.play] id={} ok={}", id, r.is_ok() as u8));
+        match r {
+            Ok(()) => { self.playing = Some(Playing { id: id.into(), since: p.ticks_ms(), started: false }); self.s.say(ui, &alloc::format!("Starting {}…", g.title)); }
+            Err(e) => self.s.say(ui, &alloc::format!("{} didn't start ({e})", g.title)),
+        }
+    }
+
+    /// The running game's news: started, refused, ended (play time).
+    fn watch_game(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
+        if self.playing.is_none() { return; }
+        let Some(e) = p.game_event() else { return };
+        let Some(pl) = self.playing.as_mut() else { return };
+        match e {
+            GameEvent::Started => { pl.started = true; pl.since = p.ticks_ms(); }
+            GameEvent::Refused(why) => {
+                let id = pl.id.clone();
+                self.playing = None;
+                self.s.say(ui, &alloc::format!("{id} didn't start (refused, {why})"));
+            }
+            GameEvent::Ended => {
+                let (id, ms) = (pl.id.clone(), p.ticks_ms().saturating_sub(pl.since));
+                self.playing = None;
+                p.log(&alloc::format!("[sexport.played] id={id} ms={ms}"));
+                let now = p.civil_ms();
+                if let Some(g) = self.s.library.get_mut(&id) { g.played_ms += ms; g.last_played_ms = now; }
+                self.save_library(p);
+                self.s.refresh(ui);
+            }
+        }
+    }
+
+    pub fn load_cover(&mut self, ui: &mut Ui, p: &mut dyn Platform, id: &str) {
+        let path = disk::join(library::COVERS, id);
+        let Ok(bytes) = disk::read_all(p.disk(), &path, 16 << 20) else { return };
+        if let Some((w, h, px)) = p.decode_image(&bytes) { self.s.set_cover(ui, id, w, h, &px); }
+    }
+
+    /// Cancels the exchange in flight (the program is closing).
+    pub fn close(&mut self, p: &mut dyn Platform) {
+        if !matches!(core::mem::replace(&mut self.net, Net::Idle), Net::Idle) { p.net_cancel(); }
+        p.log("[sexport.closed]");
+    }
+
+    /// Hands a window response to Sexport and carries out what it asks. Returns true
+    /// when the person asked to quit.
+    pub fn on(&mut self, ui: &mut Ui, p: &mut dyn Platform, r: &weft::Response) -> bool {
+        let mut quit = false;
+        for d in self.s.on(ui, r) { quit |= self.act(ui, p, d); }
+        quit
+    }
+
+    /// Carries out one [`Do`]; true for [`Do::Quit`].
+    pub fn act(&mut self, ui: &mut Ui, p: &mut dyn Platform, d: Do) -> bool {
+        match d {
+            Do::Play(id) => self.play(ui, p, &id),
+            Do::Graft { id, title, repo } => {
+                if self.s.queue.busy(&id) { return false; }
+                self.s.queue.add(Job::new(&id, &title, &repo, p.ticks_ms()));
+                self.s.say(ui, &alloc::format!("Grafting {title}…"));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::Update(id) => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                if g.repo.is_empty() || self.s.queue.busy(&id) { return false; }
+                self.s.queue.add(Job::update(&id, &g.title, &g.repo, &g.version, p.ticks_ms()));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::Cancel(id) => {
+                let active = self.s.queue.active().is_some_and(|j| j.id == id);
+                if active && !matches!(core::mem::replace(&mut self.net, Net::Idle), Net::Idle) { p.net_cancel(); }
+                if let Some(j) = self.s.queue.jobs.iter_mut().find(|j| j.id == id) { j.cancel(); }
+                let _ = p.disk().remove(&part_of(&id));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::Prune(id) => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                if let Err(e) = self.backup(ui, p, &g, false) { self.s.say(ui, &alloc::format!("{} was not pruned: its saves couldn't be backed up ({e})", g.title)); return false; }
+                match disk::remove_tree(p.disk(), &g.folder()) {
+                    Ok(()) => {
+                        self.s.library.remove(&id);
+                        self.save_library(p);
+                        let _ = p.disk().remove(&disk::join(library::COVERS, &id));
+                        self.s.open(ui, Page::Library);
+                        self.s.say(ui, &alloc::format!("Pruned {}; its saves stay backed up", g.title));
+                    }
+                    Err(e) => self.s.say(ui, &alloc::format!("Couldn't prune {}: {e}", g.title)),
+                }
+            }
+            Do::Backup(id) => { if let Some(g) = self.s.library.get(&id).cloned() { let _ = self.backup(ui, p, &g, true); } }
+            Do::Restore { id, backup } => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                let zip = disk::join(&g.backups_folder(), &backup);
+                // What is there now is kept first.
+                if let Err(e) = self.backup(ui, p, &g, false) { self.s.say(ui, &alloc::format!("Nothing was restored: the current saves couldn't be backed up ({e})")); return false; }
+                match saves::restore(p.disk(), &zip, &g.saves_folder()) {
+                    Ok(n) => { p.log(&alloc::format!("[sexport.restore] id={id} files={n}")); self.s.say(ui, &alloc::format!("Restored {n} save files")); }
+                    Err(e) => self.s.say(ui, &alloc::format!("Restore failed: {e}")),
+                }
+                self.list_backups(ui, p, &id);
+            }
+            Do::Export { id, backup } => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                match p.export(&disk::join(&g.backups_folder(), &backup), &backup) {
+                    Ok(true) => self.s.say(ui, "Backup exported"),
+                    Ok(false) => {}
+                    Err(e) => self.s.say(ui, &e),
+                }
+            }
+            Do::Import(id) => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                let _ = disk::mkdirs(p.disk(), &g.backups_folder());
+                let to = disk::join(&g.backups_folder(), &saves::name_for(&id, p.civil_ms()));
+                match p.import(&to, 1 << 30) { Ok(true) => self.s.say(ui, "Backup imported; Restore puts it in place"), Ok(false) => {} Err(e) => self.s.say(ui, &e) }
+                self.list_backups(ui, p, &id);
+            }
+            Do::Cover(id) => {
+                let _ = disk::mkdirs(p.disk(), library::COVERS);
+                match p.import(&disk::join(library::COVERS, &id), 16 << 20) { Ok(true) => self.load_cover(ui, p, &id), Ok(false) => {} Err(e) => self.s.say(ui, &e) }
+            }
+            Do::Folder(id) => {
+                let Some(g) = self.s.library.get(&id) else { return false };
+                let f = g.folder();
+                if !p.show_folder(&f) { self.s.say(ui, &alloc::format!("The game's files are in {f}")); }
+            }
+            Do::Opened(id) => self.list_backups(ui, p, &id),
+            Do::SaveLibrary => self.save_library(p),
+            Do::Quit => return true,
+            Do::LoadMods(game) => {
+                let Some(c) = mods::home(&game).community else { return false };
+                let id = job::list_job_id(&game);
+                if self.s.queue.busy(&id) { return false; }
+                self.s.queue.add(Job::mod_list(&game, c, p.ticks_ms()));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::GraftMod { game, package } => self.graft_package(ui, p, &game, &package),
+            Do::ModFromGitHub { game, repo } => {
+                let j = Job::mod_github(&game, &repo, p.ticks_ms());
+                self.queue_mod(ui, j);
+            }
+            Do::ModFromUrl { game, url } => {
+                let j = Job::mod_url(&game, &url, p.ticks_ms());
+                self.queue_mod(ui, j);
+            }
+            Do::UpdateMod { game, key } => {
+                let Some(m) = self.s.library.mods_of(&game).find(|m| m.key == key).cloned() else { return false };
+                match &m.source {
+                    mods::Source::Thunderstore { package, .. } => {
+                        if !self.s.mod_lists.contains_key(&game) {
+                            self.s.say(ui, "Thunderstore's list is still loading; try again in a moment");
+                            return self.act(ui, p, Do::LoadMods(game));
+                        }
+                        self.graft_package(ui, p, &game, &package.clone());
+                    }
+                    mods::Source::GitHub(repo) => {
+                        let mut j = Job::mod_github(&game, repo, p.ticks_ms());
+                        j.installed = Some(m.version.clone());
+                        self.queue_mod(ui, j);
+                    }
+                    mods::Source::Url(u) => { let j = Job::mod_url(&game, u, p.ticks_ms()); self.queue_mod(ui, j); }
+                }
+            }
+            Do::ToggleMod { game, key, on } => {
+                let Some(g) = self.s.library.get(&game).cloned() else { return false };
+                let home = mods::home(&game);
+                let others: BTreeSet<String> = if on { mods::owned(&self.s.library.mods, &game, &key) } else { BTreeSet::new() };
+                let Some(m) = self.s.library.mod_mut(&game, &key) else { return false };
+                if on && m.files.iter().any(|f| others.contains(f)) { self.s.say(ui, "Another mod has the same files; switch that one off first"); self.s.refresh(ui); return false; }
+                let mut m2 = m.clone();
+                let r = mods::set_enabled(p.disk(), &mut m2, &home, &g, on);
+                match r {
+                    Ok(()) => {
+                        let title = m2.title.clone();
+                        self.s.library.put_mod(m2);
+                        self.save_library(p);
+                        self.s.say(ui, &alloc::format!("{title} is {}", if on { "on" } else { "off" }));
+                    }
+                    Err(e) => self.s.say(ui, &alloc::format!("Couldn't switch it: {e}")),
+                }
+                self.s.refresh(ui);
+            }
+            Do::PruneMod { game, key } => {
+                let Some(g) = self.s.library.get(&game).cloned() else { return false };
+                let Some(m) = self.s.library.remove_mod(&game, &key) else { return false };
+                mods::prune(p.disk(), &m, &mods::home(&game), &g);
+                self.save_library(p);
+                p.log(&alloc::format!("[sexport.mod.pruned] game={game} key={key}"));
+                self.s.say(ui, &alloc::format!("Pruned {}", m.title));
+                self.s.refresh(ui);
+            }
+        }
+        false
+    }
+
+    fn queue_mod(&mut self, ui: &mut Ui, j: Job) {
+        if self.s.queue.busy(&j.id) { return; }
+        let title = j.title.clone();
+        self.s.queue.add(j);
+        self.s.say(ui, &alloc::format!("Grafting {title}…"));
+        self.s.jobs_changed(ui, true);
+    }
+
+    /// A Thunderstore package and the packages it needs that aren't grafted yet.
+    fn graft_package(&mut self, ui: &mut Ui, p: &mut dyn Platform, game: &str, package: &str) {
+        let (Some(c), Some(list)) = (mods::home(game).community, self.s.mod_lists.get(game)) else { return };
+        let have: BTreeSet<String> = self.s.library.mods_of(game).map(|m| m.key.clone()).collect();
+        let (order, missing) = mods::with_deps(list, package, &|n| have.contains(n));
+        let jobs: Vec<Job> = order.iter().map(|pkg| Job::mod_package(game, c, pkg, p.ticks_ms())).collect();
+        if !missing.is_empty() { self.s.say(ui, &alloc::format!("Thunderstore doesn't list {}, which this mod needs", missing.join(", "))); }
+        // Dependencies go in first: the queue works oldest first.
+        for j in jobs { if !self.s.queue.busy(&j.id) { self.s.queue.add(j); } }
+        self.s.jobs_changed(ui, true);
+    }
+}
