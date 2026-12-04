@@ -15,7 +15,7 @@ use crate::disk::{self, Disk};
 use crate::job::{self, Job, Step, Target, Want};
 use crate::library::{self, Game, Runs};
 use crate::release::Build;
-use crate::{cloud, files, mods, net, saves, sync, unpack, verify};
+use crate::{cloud, files, mods, net, saves, stores, sync, unpack, verify};
 
 /// One piece of news from a network exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +78,17 @@ enum Net { Idle, Fetch { status: u16, body: Vec<u8> }, Download { part: String, 
 
 /// A cloud operation waiting its turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CloudWant { Refresh, Upload { game: String, name: String }, Download { game: String, name: String } }
+enum CloudWant { Refresh, Upload { game: String, name: String }, Download { game: String, name: String }, Steam(stores::SteamAccount) }
+
+/// An exchange that runs beside the downloads: cloud saves, the Steam library.
+enum Side { Cloud(cloud::Task), Steam(stores::SteamFetch) }
+
+impl Side {
+    fn request(&self) -> Option<net::Request> { match self { Side::Cloud(t) => t.request(), Side::Steam(f) => f.request() } }
+    fn reply(&mut self, status: u16, body: &[u8]) { match self { Side::Cloud(t) => t.reply(status, body), Side::Steam(f) => f.reply(status, body) } }
+    fn is_finished(&self) -> bool { match self { Side::Cloud(t) => t.is_finished(), Side::Steam(f) => f.is_finished() } }
+    fn fail(&mut self, why: String) { match self { Side::Cloud(t) => t.step = cloud::Step::Failed(why), Side::Steam(f) => f.fail(why) } }
+}
 
 struct Playing { id: String, since: u64, started: bool }
 
@@ -88,7 +98,7 @@ pub struct Driver {
     playing: Option<Playing>,
     last_words: String,
     last_tick: u64,
-    cloud: Option<cloud::Task>,
+    cloud: Option<Side>,
     cloud_next: VecDeque<CloudWant>,
 }
 
@@ -119,6 +129,8 @@ impl Driver {
         let mut s = Sexport::build(ui, lib);
         s.cloud = settings;
         s.elsewhere = elsewhere;
+        s.owned = disk::read_all(d, stores::OWNED, stores::LIST_MAX as u64).map(|b| stores::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        s.steam_id = disk::read_all(d, stores::STEAM_ID, 64).ok().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok());
         let mut dr = Driver { s, net: Net::Idle, playing: None, last_words: String::new(), last_tick: 0, cloud: None, cloud_next: VecDeque::new() };
         let ids: Vec<String> = dr.s.library.games.iter().map(|g| g.id.clone()).collect();
         for id in ids { dr.load_cover(ui, p, &id); }
@@ -470,6 +482,30 @@ impl Driver {
                 self.s.say(ui, &alloc::format!("Grafting {title}…"));
                 self.s.jobs_changed(ui, true);
             }
+            Do::SteamConnect(a) => { self.cloud_next.retain(|w| !matches!(w, CloudWant::Steam(_))); self.cloud_next.push_back(CloudWant::Steam(a)); }
+            Do::SteamRefresh => if let Some(id) = self.s.steam_id { self.cloud_next.push_back(CloudWant::Steam(stores::SteamAccount::Id(id))); },
+            Do::EpicImport => {
+                let to = disk::join(library::ROOT, "epic-import.json");
+                match p.import(&to, stores::LIST_MAX as u64) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let got = disk::read_all(p.disk(), &to, stores::LIST_MAX as u64).map_err(String::from).and_then(|b| stores::parse_epic(&String::from_utf8_lossy(&b)));
+                        let _ = p.disk().remove(&to);
+                        match got {
+                            Ok(list) => {
+                                let n = list.len();
+                                let mut all = self.s.owned.clone();
+                                stores::replace(&mut all, stores::Shop::Epic, list);
+                                self.save_owned(p, &all);
+                                p.log(&alloc::format!("[sexport.epic] games={n}"));
+                                self.s.set_owned(ui, Some(all), &alloc::format!("{n} games on Epic"));
+                            }
+                            Err(e) => { self.s.set_owned(ui, None, &e); self.s.say(ui, &e); }
+                        }
+                    }
+                    Err(e) => self.s.say(ui, &alloc::format!("Nothing was imported ({e})")),
+                }
+            }
             Do::GraftElsewhere(id) => {
                 let Some(g) = self.s.elsewhere.get(&id).cloned() else { return false };
                 if self.s.queue.busy(&id) { return false; }
@@ -684,17 +720,17 @@ impl Driver {
                     let Some(r) = self.cloud.as_ref().and_then(|t| t.request()) else { break };
                     match p.net_start(&r) {
                         Ok(()) => self.net = Net::Cloud { status: 0, body: Vec::new(), max: r.max },
-                        Err(e) => if let Some(t) = self.cloud.as_mut() { t.step = cloud::Step::Failed(e); },
+                        Err(e) => if let Some(t) = self.cloud.as_mut() { t.fail(e); },
                     }
                 }
                 Net::Cloud { mut status, mut body, max } => {
-                    let fail = |dr: &mut Driver, why: String| if let Some(t) = dr.cloud.as_mut() { t.step = cloud::Step::Failed(why); };
+                    let fail = |dr: &mut Driver, why: String| if let Some(t) = dr.cloud.as_mut() { t.fail(why); };
                     match p.net_poll() {
                         NetEvent::Pending => { self.net = Net::Cloud { status, body, max }; if p.net_quiet() { break; } }
-                        NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); fail(self, alloc::format!("The cloud sent Sexport to {l}: give that address instead")); }
+                        NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); fail(self, alloc::format!("The reply sent Sexport to {l}: give that address instead")); }
                         NetEvent::Head { status: s, .. } => { status = s; self.net = Net::Cloud { status, body, max }; }
                         NetEvent::Bytes(b) => {
-                            if body.len() + b.len() > max { p.net_cancel(); fail(self, "The cloud's reply was larger than expected".into()); }
+                            if body.len() + b.len() > max { p.net_cancel(); fail(self, "The reply was larger than expected".into()); }
                             else { body.extend_from_slice(&b); self.net = Net::Cloud { status, body, max }; }
                         }
                         NetEvent::End => if let Some(t) = self.cloud.as_mut() { t.reply(status, &body); },
@@ -710,10 +746,16 @@ impl Driver {
     /// Starts the next cloud operation; false when none waits.
     fn cloud_begin(&mut self, ui: &mut Ui, p: &mut dyn Platform) -> bool {
         let Some(want) = self.cloud_next.pop_front() else { return false };
+        if let CloudWant::Steam(a) = want {
+            self.s.set_owned(ui, None, "Fetching your Steam library…");
+            self.cloud = Some(Side::Steam(stores::SteamFetch::new(&a)));
+            return true;
+        }
         let Some(store) = self.s.cloud.store.clone() else { self.cloud_next.clear(); self.s.say(ui, "Set up cloud saves first (Storage → Cloud Saves)"); return true };
         let task = match want {
             CloudWant::Refresh => cloud::Task::refresh(store),
             CloudWant::Download { game, name } => cloud::Task::download(store, &game, &name),
+            CloudWant::Steam(_) => return true,
             CloudWant::Upload { game, name } => {
                 let Some(g) = self.s.library.get(&game).cloned() else { return true };
                 let zip = disk::join(&g.backups_folder(), &name);
@@ -727,12 +769,36 @@ impl Driver {
             }
         };
         self.s.set_cloud(ui, None, &task.words());
-        self.cloud = Some(task);
+        self.cloud = Some(Side::Cloud(task));
         true
     }
 
+    fn steam_done(&mut self, ui: &mut Ui, p: &mut dyn Platform, f: stores::SteamFetch) {
+        p.log(&alloc::format!("[sexport.steam] ok={} games={}", (f.step == stores::Step::Done) as u8, f.games.len()));
+        match f.step {
+            stores::Step::Done => {
+                if f.id != 0 { self.s.steam_id = Some(f.id); let _ = disk::write_all(p.disk(), stores::STEAM_ID, alloc::format!("{}\n", f.id).as_bytes()); }
+                let n = f.games.len();
+                let mut all = self.s.owned.clone();
+                stores::replace(&mut all, stores::Shop::Steam, f.games);
+                self.save_owned(p, &all);
+                self.s.set_owned(ui, Some(all), &alloc::format!("{n} games on Steam"));
+            }
+            stores::Step::Failed(w) => { self.s.set_owned(ui, None, &w); self.s.say(ui, &w); }
+            _ => {}
+        }
+    }
+
+    fn save_owned(&mut self, p: &mut dyn Platform, all: &[stores::Owned]) {
+        if let Err(e) = disk::write_all(p.disk(), stores::OWNED, stores::to_text(all).as_bytes()) { p.log(&alloc::format!("[sexport.owned.save.failed] {e}")); }
+    }
+
     fn cloud_done(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
-        let Some(mut t) = self.cloud.take() else { return };
+        let mut t = match self.cloud.take() {
+            Some(Side::Cloud(t)) => t,
+            Some(Side::Steam(f)) => return self.steam_done(ui, p, f),
+            None => return,
+        };
         let ok = t.step == cloud::Step::Done;
         let mut words = t.words();
         if let (true, Some(data)) = (ok, t.got.take()) {
