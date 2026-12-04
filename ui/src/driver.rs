@@ -15,7 +15,7 @@ use crate::disk::{self, Disk};
 use crate::job::{self, Job, Step, Target, Want};
 use crate::library::{self, Game, Runs};
 use crate::release::Build;
-use crate::{cloud, files, mods, net, saves, unpack, verify};
+use crate::{cloud, files, mods, net, saves, sync, unpack, verify};
 
 /// One piece of news from a network exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,8 +108,17 @@ impl Driver {
         let settings = disk::read_all(d, cloud::SETTINGS, 64 << 10).map(|b| cloud::Settings::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         // A sealed copy cut off on its way is of no use.
         let _ = disk::remove_tree(d, cloud::SEALED);
+        // Another device's record: its games this one lacks, and its cloud saves if none here.
+        let synced = disk::read_all(d, sync::SYNC, sync::SYNC_MAX).map(|b| sync::parse(&String::from_utf8_lossy(&b))).ok();
+        let mut settings = settings;
+        let mut elsewhere = library::Library::default();
+        if let Some((other, c)) = synced {
+            elsewhere = sync::elsewhere(&lib, &other);
+            if settings.store.is_none() && c.store.is_some() { settings = c; let _ = disk::write_all(d, cloud::SETTINGS, settings.to_text().as_bytes()); }
+        }
         let mut s = Sexport::build(ui, lib);
         s.cloud = settings;
+        s.elsewhere = elsewhere;
         let mut dr = Driver { s, net: Net::Idle, playing: None, last_words: String::new(), last_tick: 0, cloud: None, cloud_next: VecDeque::new() };
         let ids: Vec<String> = dr.s.library.games.iter().map(|g| g.id.clone()).collect();
         for id in ids { dr.load_cover(ui, p, &id); }
@@ -126,6 +135,17 @@ impl Driver {
     pub fn save_library(&mut self, p: &mut dyn Platform) {
         let text = self.s.library.to_text();
         if let Err(e) = disk::write_all(p.disk(), library::LIBRARY, text.as_bytes()) { p.log(&alloc::format!("[sexport.save.failed] {e}")); }
+        self.save_sync(p);
+    }
+
+    /// The record the platform syncs between the person's devices.
+    fn save_sync(&mut self, p: &mut dyn Platform) {
+        let text = sync::to_text(&self.s.library, &self.s.elsewhere, &self.s.cloud);
+        if disk::read_all(p.disk(), sync::SYNC, sync::SYNC_MAX).is_ok_and(|b| b == text.as_bytes()) { return; }
+        match disk::write_all(p.disk(), sync::SYNC, text.as_bytes()) {
+            Ok(()) => p.log(&alloc::format!("[sexport.sync] games={} elsewhere={}", self.s.library.games.iter().filter(|g| !g.is_system()).count(), self.s.elsewhere.games.len())),
+            Err(e) => p.log(&alloc::format!("[sexport.sync.failed] {e}")),
+        }
     }
 
     /// One turn of the loop: the downloads move on (a few network steps at most, so the
@@ -302,6 +322,13 @@ impl Driver {
             Err(e) => p.log(&alloc::format!("[sexport.files.failed] id={} {e}", g.id)),
         }
         self.s.verified.remove(&g.id);
+        let mut g = g;
+        // A game from another device keeps the settings it had there.
+        if let Some(e) = self.s.elsewhere.get(&g.id).cloned() {
+            g.prefs = e.prefs; g.favourite = e.favourite;
+            self.s.elsewhere.games.retain(|o| o.id != g.id);
+            self.s.elsewhere.mods.retain(|m| m.game != g.id);
+        }
         self.s.library.put(g);
         self.save_library(p);
         if let Some(j) = self.job() { j.unpacked(Ok(())); }
@@ -442,6 +469,23 @@ impl Driver {
                 self.s.queue.add(Job::new(&id, &title, &repo, p.ticks_ms()));
                 self.s.say(ui, &alloc::format!("Grafting {title}…"));
                 self.s.jobs_changed(ui, true);
+            }
+            Do::GraftElsewhere(id) => {
+                let Some(g) = self.s.elsewhere.get(&id).cloned() else { return false };
+                if self.s.queue.busy(&id) { return false; }
+                let now = p.ticks_ms();
+                self.s.queue.add(Job::new(&g.id, &g.title, &g.repo, now));
+                let mods: Vec<mods::Mod> = self.s.elsewhere.mods_of(&id).cloned().collect();
+                for m in &mods { self.s.queue.add(Job::mod_source(&id, &m.source, now)); }
+                p.log(&alloc::format!("[sexport.sync.graft] id={id} mods={}", mods.len()));
+                self.s.say(ui, &alloc::format!("Grafting {} as on your other device{}…", g.title, if mods.is_empty() { String::new() } else { alloc::format!(", with {} mods", mods.len()) }));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::Forget(id) => {
+                self.s.elsewhere.games.retain(|g| g.id != id);
+                self.s.elsewhere.mods.retain(|m| m.game != id);
+                self.save_sync(p);
+                self.s.refresh(ui);
             }
             Do::Update(id) => {
                 let Some(g) = self.s.library.get(&id).cloned() else { return false };
@@ -626,6 +670,7 @@ impl Driver {
     fn save_cloud(&mut self, p: &mut dyn Platform) {
         let text = self.s.cloud.to_text();
         if let Err(e) = disk::write_all(p.disk(), cloud::SETTINGS, text.as_bytes()) { p.log(&alloc::format!("[sexport.cloud.save.failed] {e}")); }
+        self.save_sync(p);
     }
 
     /// Moves the cloud operation along: a few exchange steps at most per turn.

@@ -79,6 +79,10 @@ pub enum Do {
     CloudRefresh,
     /// Seal backup `backup` of game `id` and upload it.
     CloudUpload { id: String, backup: String },
+    /// Graft a game listed by another of the person's devices, with its mods.
+    GraftElsewhere(String),
+    /// Stop offering a game from another device.
+    Forget(String),
     /// Download save `name` of game `id` and open it among its backups.
     CloudDownload { id: String, name: String },
     Quit,
@@ -91,7 +95,7 @@ pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String), Storage
 enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(String), Cancel(String), Prune(String), Backup(String), Restore, Export, Import(String), Cover(String), Folder(String), Add, Retry(String),
     Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String),
     UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String),
-    CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String) }
+    CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String), GraftElsewhere(String), Forget(String) }
 
 /// Which games the library shows: all, favourites, or one of the person's collections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +197,8 @@ pub struct Sexport {
     pub verified: BTreeMap<String, Result<Report, String>>,
     /// The Storage page's measures, once made.
     pub rooms: Option<Vec<Room>>,
+    /// Games another of the person's devices has and this one doesn't (with their mods).
+    pub elsewhere: Library,
     /// Where save backups are kept in the cloud, and whether they go up on their own.
     pub cloud: cloud::Settings,
     /// The cloud's saves, once read.
@@ -285,7 +291,7 @@ impl Sexport {
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
             asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None, asking_args: None, asking_collections: None,
-            shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
+            shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), elsewhere: Library::default(), cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
             mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
         s.cols = s.columns(ui);
         s.refresh(ui);
@@ -444,6 +450,7 @@ impl Sexport {
         let n_updatable = self.library.games.iter().filter(|g| !g.is_system() && !g.repo.is_empty()).count();
         if n_updatable > 0 { self.button(ui, bar, "Check All for Updates", ButtonStyle::Flat, Action::UpdateAll); }
         self.button(ui, bar, "Storage", ButtonStyle::Flat, Action::Nav(Page::Storage));
+        self.elsewhere_card(ui, body);
         // The last game played, large, first: as Steam's "Continue playing".
         if q.is_empty() {
             if let Some(g) = games.iter().filter(|g| g.last_played_ms > 0 && g.runs == Runs::Here).max_by_key(|g| g.last_played_ms).cloned() {
@@ -685,6 +692,23 @@ impl Sexport {
             }
             self.button(ui, row, "Import…", ButtonStyle::Flat, Action::Import(id.into()));
             self.cloud_saves(ui, saves, id);
+        }
+    }
+
+    /// Games from the person's other devices (through Leeloo Passport), ready to graft.
+    fn elsewhere_card(&mut self, ui: &mut Ui, body: Id) {
+        if self.elsewhere.games.is_empty() { return; }
+        let card = ui.card(body, Layout::column().gap(8.0).padding(14.0).fill_width());
+        ui.text(card, "From your other devices", TextStyle::Heading);
+        ui.text(card, "Synced through Leeloo Passport, end to end. Grafting one brings its mods and settings too.", TextStyle::Caption);
+        for g in self.elsewhere.games.clone() {
+            let row = ui.row(card);
+            let n = self.elsewhere.mods_of(&g.id).count();
+            let mods = match n { 0 => String::new(), 1 => " · 1 mod".into(), n => alloc::format!(" · {n} mods") };
+            let t = ui.text(row, &alloc::format!("{} · {}{mods}", g.title, if g.version.is_empty() { g.repo.clone() } else { g.version.clone() }), TextStyle::Body);
+            ui.set_layout(t, Layout::default().grow(1.0));
+            self.button(ui, row, "Graft", ButtonStyle::Primary, Action::GraftElsewhere(g.id.clone()));
+            self.button(ui, row, "Forget", ButtonStyle::Flat, Action::Forget(g.id.clone()));
         }
     }
 
@@ -1057,6 +1081,8 @@ impl Sexport {
                 Vec::new()
             }
             Action::CloudRefresh => vec![Do::CloudRefresh],
+            Action::GraftElsewhere(id) => vec![Do::GraftElsewhere(id)],
+            Action::Forget(id) => vec![Do::Forget(id)],
             Action::CloudUpload => match (self.game_id(), self.selected_backup(ui)) { (Some(id), Some(backup)) => vec![Do::CloudUpload { id, backup }], _ => Vec::new() },
             Action::CloudDownload(name) => match self.game_id() { Some(id) => vec![Do::CloudDownload { id, name }], None => Vec::new() },
             Action::Add => { self.asking_repo = Some(ui.prompt("Add a Game from GitHub", "The project's GitHub address or owner/name, for example Zelda64Recomp/Zelda64Recomp:", "")); Vec::new() }

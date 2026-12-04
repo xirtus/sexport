@@ -21,6 +21,7 @@ pub mod mods;
 pub mod net;
 pub mod release;
 pub mod saves;
+pub mod sync;
 pub mod unpack;
 pub mod verify;
 
