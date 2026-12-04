@@ -365,3 +365,41 @@ fn cloud_saves_go_up_sealed_on_their_own_and_come_back() {
     assert!(p.disk.size(&disk::join(&g.backups_folder(), &name)).is_none());
     assert!(dr.s.cloud_words.contains("SHA-256"), "{}", dr.s.cloud_words);
 }
+
+#[test]
+fn games_from_another_device_graft_with_their_mods_and_settings() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    // The record another device left (through Passport): game b with a GitHub mod, and cloud saves.
+    disk::mkdirs(&mut p.disk, library::ROOT).unwrap();
+    let record = "# Sexport sync 1\ncloud.store=github:me/saves@main/sexport\ncloud.auto=on\n\n[game]\nid=b\ntitle=B\nrepo=a/b\nversion=v1\nfavourite=1\ncollections=Shooters\n\n[mod]\ngame=b\nkey=m-cool\ntitle=cool\nversion=v2\nsource=github:m/cool\nfiles=cool.nrm\nenabled=1\n";
+    disk::write_all(&mut p.disk, sexport_ui::sync::SYNC, record.as_bytes()).unwrap();
+    let mut dr = Driver::start(&mut ui, &mut p);
+    assert_eq!(dr.s.elsewhere.games.len(), 1);
+    assert_eq!(dr.s.elsewhere.mods.len(), 1, "{:?}", dr.s.elsewhere.mods);
+    assert!(dr.s.cloud.store.is_some() && dr.s.cloud.auto, "cloud saves set up as on the other device");
+    let pack = zip(&[("cool.pak", b"PAK")]);
+    let hash = sexport_ui::verify::hex(&sexport_ui::verify::sha256(&pack));
+    p.reply("https://api.github.com/repos/m/cool/releases/latest", format!(r#"{{"tag_name":"v2","assets":[
+        {{"name":"cool.zip","size":{},"browser_download_url":"https://github.com/m/cool/releases/download/v2/cool.zip","digest":"sha256:{hash}"}}]}}"#, pack.len()).as_bytes());
+    p.reply("https://github.com/m/cool/releases/download/v2/cool.zip", &pack);
+    dr.act(&mut ui, &mut p, Do::GraftElsewhere("b".into()));
+    graft_b(&mut dr, &mut ui, &mut p, "https://api.github.com/repos/a/b/releases/latest", "v1");
+    let b = dr.s.library.get("b").expect("grafted").clone();
+    assert!(b.favourite);
+    assert_eq!(b.prefs.collections, ["Shooters"]);
+    assert_eq!(dr.s.library.mods.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["m-cool"], "{:?}", dr.s.queue.jobs.iter().map(|j| (j.id.clone(), j.words())).collect::<Vec<_>>());
+    assert!(dr.s.elsewhere.games.is_empty());
+    // The record now holds b as this device's own, with its mod.
+    let text = String::from_utf8(disk::read_all(&mut p.disk, sexport_ui::sync::SYNC, 1 << 20).unwrap()).unwrap();
+    let (lib, cloud) = sexport_ui::sync::parse(&text);
+    assert_eq!((lib.games.len(), lib.mods.len(), cloud.auto), (1, 1, true));
+    // Forget drops a game offered from elsewhere.
+    disk::write_all(&mut p.disk, sexport_ui::sync::SYNC, b"[game]\nid=c\ntitle=C\nrepo=a/c\n").unwrap();
+    let mut dr = Driver::start(&mut ui, &mut p);
+    assert_eq!(dr.s.elsewhere.games.len(), 1);
+    dr.act(&mut ui, &mut p, Do::Forget("c".into()));
+    let text = String::from_utf8(disk::read_all(&mut p.disk, sexport_ui::sync::SYNC, 1 << 20).unwrap()).unwrap();
+    assert!(!text.contains("id=c"));
+    assert!(text.contains("id=b"));
+}
