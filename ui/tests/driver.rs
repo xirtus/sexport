@@ -242,3 +242,62 @@ fn gamebanana_lists_and_grafts_and_nexus_asks_with_the_keychain() {
     run(&mut dr, &mut ui, &mut p);
     assert!(p.disk.size("/data/sexport/games/shipwright/mods/b.otr").is_some());
 }
+
+/// Grafts game `b` from release `tag` (the same files each time).
+fn graft_b(dr: &mut Driver, ui: &mut Ui, p: &mut Fake, url: &str, tag: &str) {
+    let z = zip(&[("Game/game", b"\x7fELF-pretend"), ("Game/data/level.bin", b"level one"), ("Game/sexport.txt", b"program=game\n")]);
+    let hash = sexport_ui::verify::hex(&sexport_ui::verify::sha256(&z));
+    let file = format!("https://github.com/a/b/releases/download/{tag}/b-sexos-x86_64.zip");
+    p.reply(url, format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"b-sexos-x86_64.zip","size":{},"browser_download_url":"{file}","digest":"sha256:{hash}"}}]}}"#, z.len()).as_bytes());
+    p.reply(&file, &z);
+    run(dr, ui, p);
+}
+
+#[test]
+fn verify_finds_a_changed_file_and_repair_grafts_the_same_version_again() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    let mut dr = Driver::start(&mut ui, &mut p);
+    dr.act(&mut ui, &mut p, Do::Graft { id: "b".into(), title: "B".into(), repo: "a/b".into() });
+    graft_b(&mut dr, &mut ui, &mut p, "https://api.github.com/repos/a/b/releases/latest", "v1");
+    assert!(p.log.iter().any(|l| l == "[sexport.files] id=b files=3"), "{:?}", p.log);
+    dr.act(&mut ui, &mut p, Do::Verify("b".into()));
+    assert!(dr.s.verified["b"].as_ref().unwrap().ok());
+    // A save written later is the person's: still fine.
+    disk::mkdirs(&mut p.disk, "/data/sexport/games/b/saves").unwrap();
+    disk::write_all(&mut p.disk, "/data/sexport/games/b/saves/slot", b"mine").unwrap();
+    dr.act(&mut ui, &mut p, Do::Verify("b".into()));
+    assert!(dr.s.verified["b"].as_ref().unwrap().ok());
+    disk::write_all(&mut p.disk, "/data/sexport/games/b/data/level.bin", b"level 0ne").unwrap();
+    dr.act(&mut ui, &mut p, Do::Verify("b".into()));
+    let r = dr.s.verified["b"].clone().unwrap();
+    assert_eq!(r.changed, ["data/level.bin"]);
+    // Repair asks for the grafted version by its tag, not the newest.
+    dr.act(&mut ui, &mut p, Do::Repair("b".into()));
+    graft_b(&mut dr, &mut ui, &mut p, "https://api.github.com/repos/a/b/releases/tags/v1", "v1");
+    assert_eq!(disk::read_all(&mut p.disk, "/data/sexport/games/b/data/level.bin", 100).unwrap(), b"level one");
+    assert_eq!(disk::read_all(&mut p.disk, "/data/sexport/games/b/saves/slot", 100).unwrap(), b"mine");
+    assert!(!dr.s.verified.contains_key("b"), "a new graft forgets the old verdict");
+    dr.act(&mut ui, &mut p, Do::Verify("b".into()));
+    assert!(dr.s.verified["b"].as_ref().unwrap().ok());
+    // Storage measures it; Prune takes its file list too.
+    dr.act(&mut ui, &mut p, Do::Storage);
+    let rooms = dr.s.rooms.clone().unwrap();
+    assert_eq!(rooms.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["b"]);
+    assert!(rooms[0].files > 0 && rooms[0].backups > 0, "{rooms:?}");
+    dr.act(&mut ui, &mut p, Do::Prune("b".into()));
+    assert!(p.disk.size("/data/sexport/manifests/b.txt").is_none());
+}
+
+#[test]
+fn check_all_for_updates_asks_for_every_game_and_mod() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    zelda_library(&mut p);
+    let mut dr = Driver::start(&mut ui, &mut p);
+    dr.act(&mut ui, &mut p, Do::UpdateAll);
+    assert!(dr.s.queue.busy("zelda64recomp"));
+    // System games have nothing to update.
+    assert!(!dr.s.queue.busy("driftspark"));
+    assert!(p.log.iter().any(|l| l.starts_with("[sexport.updateall] games=1 mods=0")), "{:?}", p.log);
+}

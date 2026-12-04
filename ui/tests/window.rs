@@ -96,7 +96,7 @@ fn a_graft_runs_from_release_to_library() {
     j.unpacked(Ok(()));
     s.library.put(Game { id: "zelda64recomp".into(), title: "Zelda 64: Recompiled".into(), repo: "Zelda64Recomp/Zelda64Recomp".into(), system: "Nintendo 64".into(),
         version: "v1.2.1".into(), asset: "Zelda64Recompiled-Linux-X64.zip".into(), runs: Runs::Crossdress, program: u.program.unwrap(), saves: "saves".into(),
-        sha256: hash, checked: Checked::GitHub, size: u.bytes, added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false });
+        sha256: hash, checked: Checked::GitHub, size: u.bytes, added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false, prefs: Default::default() });
     s.jobs_changed(&mut ui, true);
     assert_eq!(s.games_in_side().len(), 3);
     // Its page says it waits for Crossdress, and Play explains instead of starting.
@@ -181,3 +181,43 @@ fn keyboard_shortcuts_parse() {
     assert_eq!(s.page, Page::Catalog);
 }
 
+
+#[test]
+fn collections_shelves_and_game_settings() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut s = Sexport::build(&mut ui, sexport_ui::with_system_games(sexport_ui::library::Library::default()));
+    let mut z = Game::system(sexport_ui::catalog::find("driftspark").unwrap());
+    z.id = "zelda64recomp".into(); z.title = "Zelda 64: Recompiled".into(); z.repo = "Zelda64Recomp/Zelda64Recomp".into(); z.checked = Checked::GitHub;
+    s.library.put(z);
+    s.refresh(&mut ui);
+    let click = |s: &mut Sexport, ui: &mut Ui, label: &str| -> Vec<Do> {
+        let b = s.buttons(ui).into_iter().find(|(_, l)| l == label).unwrap_or_else(|| panic!("no {label} button")).0;
+        s.on(ui, &weft::Response::Clicked(b))
+    };
+    // The game's settings: launch options and collections through prompts.
+    s.open(&mut ui, Page::Game("zelda64recomp".into()));
+    let labels: Vec<String> = s.buttons(&ui).into_iter().map(|(_, l)| l).collect();
+    assert!(labels.iter().any(|l| l == "Verify Files"), "{labels:?}");
+    assert_eq!(click(&mut s, &mut ui, "Verify Files"), vec![Do::Verify("zelda64recomp".into())]);
+    let change: Vec<_> = s.buttons(&ui).into_iter().filter(|(_, l)| l == "Change…").map(|(b, _)| b).collect();
+    assert_eq!(change.len(), 2);
+    s.on(&mut ui, &weft::Response::Clicked(change[1]));
+    let d = s.asking().expect("asks for collections");
+    let out = s.on(&mut ui, &weft::Response::Dialog(d, weft::DialogValue::Text("N64, Favourite Zeldas, N64, ".into())));
+    assert_eq!(out, vec![Do::SaveLibrary]);
+    assert_eq!(s.library.get("zelda64recomp").unwrap().prefs.collections, ["N64", "Favourite Zeldas"]);
+    let change: Vec<_> = s.buttons(&ui).into_iter().filter(|(_, l)| l == "Change…").map(|(b, _)| b).collect();
+    s.on(&mut ui, &weft::Response::Clicked(change[0]));
+    let d = s.asking().expect("asks for launch options");
+    s.on(&mut ui, &weft::Response::Dialog(d, weft::DialogValue::Text("  --no-intro\n".into())));
+    assert_eq!(s.library.get("zelda64recomp").unwrap().prefs.args, "--no-intro");
+    // The library's shelves: the collection shows only its games.
+    s.open(&mut ui, Page::Library);
+    click(&mut s, &mut ui, "N64");
+    let labels: Vec<String> = s.buttons(&ui).into_iter().map(|(_, l)| l).collect();
+    assert!(labels.iter().any(|l| l.starts_with("Zelda")), "{labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("Driftspark")), "{labels:?}");
+    assert_eq!(click(&mut s, &mut ui, "Check All for Updates"), vec![Do::UpdateAll]);
+    assert_eq!(click(&mut s, &mut ui, "Storage"), vec![Do::Storage]);
+    assert_eq!(s.page, Page::Storage);
+}

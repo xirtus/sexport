@@ -7,7 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
-pub use sexport_core::{catalog, disk, job, json, library, mods, release, saves, unpack, verify, with_system_games};
+pub use sexport_core::{catalog, disk, files, job, json, library, mods, release, saves, unpack, verify, with_system_games};
 
 pub mod app;
 pub mod cover;
