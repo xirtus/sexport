@@ -52,10 +52,9 @@ pub enum Do {
     LoadMods(String),
     /// Graft Thunderstore package `package` (`Owner-Name`) and what it needs.
     GraftMod { game: String, package: String },
-    /// Graft a mod from the newest release of GitHub `repo`.
-    ModFromGitHub { game: String, repo: String },
-    /// Graft a mod from a plain https address.
-    ModFromUrl { game: String, url: String },
+    /// Graft a mod from a link the person pasted (any site Sexport knows, an
+    /// `nxm://` link, `owner/name`, or an https address).
+    AddMod { game: String, link: String },
     /// Switch a mod on or off.
     ToggleMod { game: String, key: String, on: bool },
     /// Graft the newest version of a mod.
@@ -70,7 +69,7 @@ pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(String), Cancel(String), Prune(String), Backup(String), Restore, Export, Import(String), Cover(String), Folder(String), Add, Retry(String),
-    Mods(String), GraftMod(String), AddModGitHub, AddModUrl, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String) }
+    Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String) }
 
 /// What a game's page and card show, from the library, the catalog or both.
 #[derive(Clone, Debug)]
@@ -156,8 +155,7 @@ pub struct Sexport {
     asking_repo: Option<DialogId>,
     asking_prune: Option<(DialogId, String)>,
     asking_restore: Option<(DialogId, String, String)>,
-    asking_mod_repo: Option<(DialogId, String)>,
-    asking_mod_url: Option<(DialogId, String)>,
+    asking_mod_link: Option<(DialogId, String)>,
     asking_mod_prune: Option<(DialogId, String, String)>,
     /// Each Thunderstore community's packages, by game id, once fetched.
     pub mod_lists: BTreeMap<String, Vec<Package>>,
@@ -239,7 +237,7 @@ impl Sexport {
         let nav: [(Id, Page); 3] = [nav[0].clone(), nav[1].clone(), nav[2].clone()];
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
-            asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_repo: None, asking_mod_url: None, asking_mod_prune: None,
+            asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None,
             mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
         s.cols = s.columns(ui);
         s.refresh(ui);
@@ -610,8 +608,7 @@ impl Sexport {
         });
         let row = ui.row(body);
         self.button(ui, row, "‹ Back", ButtonStyle::Flat, Action::Open(id.into()));
-        self.button(ui, row, "Add from GitHub…", ButtonStyle::Normal, Action::AddModGitHub);
-        self.button(ui, row, "Add from Address…", ButtonStyle::Normal, Action::AddModUrl);
+        self.button(ui, row, "Add a Mod…", ButtonStyle::Normal, Action::AddMod);
         if !mine.is_empty() { self.button(ui, row, "Update All", ButtonStyle::Flat, Action::UpdateAllMods); }
         if !home.kinds.is_empty() {
             ui.text(body, &alloc::format!("{} loads {} files as mods. Switching a mod off renames its files so the game skips them.", g.title, home.kinds.join(" and ")), TextStyle::Caption);
@@ -642,29 +639,41 @@ impl Sexport {
                 self.button(ui, r, "Prune…", ButtonStyle::Flat, Action::PruneMod(m.key.clone()));
             }
         }
-        // Thunderstore.
-        let card = ui.card(body, Layout::column().gap(10.0).padding(14.0).fill_width());
-        let Some(community) = home.community else {
+        let sites = mods::sites(id);
+        if sites.is_empty() {
+            let card = ui.card(body, Layout::column().gap(10.0).padding(14.0).fill_width());
             ui.text(card, "Find more", TextStyle::Heading);
-            ui.paragraph(card, "This game has no Thunderstore community. Add mods from a GitHub project's releases or from any https address. GameBanana and Nexus Mods are coming.");
+            ui.paragraph(card, "No mod site Sexport knows has a section for this game. Add a Mod takes a link to a mod on GameBanana, Nexus Mods, Thunderstore or GitHub, a Nexus Mods \"Mod Manager Download\" (nxm://) link, or any https address of a mod file.");
             return;
-        };
+        }
+        for site in sites { self.site_card(ui, body, id, &site, &mine); }
+    }
+
+    /// One mod site's list on a game's Mods page.
+    fn site_card(&mut self, ui: &mut Ui, body: Id, id: &str, site: &mods::Site, mine: &[mods::Mod]) {
+        let card = ui.card(body, Layout::column().gap(10.0).padding(14.0).fill_width());
         let head = ui.group(card, Layout::row().gap(10.0).fill_width());
-        let t = ui.text(head, "Thunderstore", TextStyle::Heading);
+        let t = ui.text(head, site.name(), TextStyle::Heading);
         ui.set_layout(t, Layout::default().grow(1.0));
-        let f = ui.field(head, &self.mod_query, "Search mods");
-        ui.set_layout(f, Layout::default().width(230.0));
-        ui.set_label(f, "Search mods");
-        self.mod_search = Some(f);
-        ui.text(card, &alloc::format!("thunderstore.io/c/{community} · Thunderstore lists no checksums, so these come over a secure connection only. Mods a mod needs are grafted with it."), TextStyle::Caption);
-        let list_job = self.queue.for_game(&job::list_job_id(id)).cloned();
-        let Some(list) = self.mod_lists.get(id).cloned() else {
-            match list_job {
+        if self.mod_search.is_none() {
+            let f = ui.field(head, &self.mod_query, "Search mods");
+            ui.set_layout(f, Layout::default().width(230.0));
+            ui.set_label(f, "Search mods");
+            self.mod_search = Some(f);
+        }
+        let note = match site {
+            mods::Site::Thunderstore(_) => "Thunderstore lists no checksums, so these come over a secure connection only. Mods a mod needs are grafted with it.",
+            mods::Site::GameBanana(_) => "GameBanana's newest mods for this game. It lists no SHA-256, so these come over a secure connection only; files with programs in them are never picked.",
+        };
+        ui.text(card, &alloc::format!("{} · {note}", site.page()), TextStyle::Caption);
+        let lid = job::list_job_id(id, site);
+        let Some(list) = self.mod_lists.get(&lid).cloned() else {
+            match self.queue.for_game(&lid).cloned() {
                 Some(j) if matches!(j.step, Step::Failed(_)) => {
                     ui.text(card, &j.words(), TextStyle::Body);
                     self.button(ui, card, "Try Again", ButtonStyle::Normal, Action::LoadMods(id.into()));
                 }
-                _ => { ui.text(card, "Loading Thunderstore's mods…", TextStyle::Body); }
+                _ => { ui.text(card, &alloc::format!("Loading {}'s mods…", site.name()), TextStyle::Body); }
             }
             return;
         };
@@ -677,9 +686,11 @@ impl Sexport {
             let r = ui.group(card, Layout::row().gap(12.0).fill_width());
             let col = ui.group(r, Layout::column().gap(2.0).grow(1.0));
             ui.text(col, &p.title(), TextStyle::Body);
-            ui.text(col, &alloc::format!("by {} · {} · {} downloads · updated {}", p.owner, p.version, p.downloads, p.updated), TextStyle::Caption);
+            let ver = if p.version.is_empty() { String::new() } else { alloc::format!("{} · ", p.version) };
+            let count = match site { mods::Site::Thunderstore(_) => alloc::format!("{} downloads", p.downloads), mods::Site::GameBanana(_) => alloc::format!("{} views · {} likes", p.downloads, p.rating) };
+            ui.text(col, &alloc::format!("by {} · {ver}{count} · updated {}", p.owner, p.updated), TextStyle::Caption);
             if !p.description.is_empty() { let d = ui.text(col, &short(&p.description, 140), TextStyle::Caption); ui.set_layout(d, Layout::default().fill_width()); }
-            let key = mods::key_for(&mods::Source::Thunderstore { community: community.into(), package: p.full_name.clone() });
+            let key = mods::key_for(&p.source);
             let jid = job::mod_job_id(id, &key);
             if let Some(j) = self.queue.for_game(&jid).filter(|j| !j.is_finished()) {
                 let c = ui.group(r, Layout::column().gap(2.0).width(160.0));
@@ -687,12 +698,15 @@ impl Sexport {
                 ui.set_layout(bar, Layout::default().fill_width());
                 let words = ui.text(c, &j.words(), TextStyle::Caption);
                 self.progress.push((jid, bar, words));
-            } else {
-                match mine.iter().find(|m| m.key == key) {
-                    Some(m) if m.version == p.version => { let b = ui.button(r, "Grafted"); ui.set_enabled(b, false); }
-                    Some(_) => { self.button(ui, r, "Update", ButtonStyle::Normal, Action::UpdateMod(key)); }
-                    None => { self.button(ui, r, "Graft", ButtonStyle::Primary, Action::GraftMod(p.full_name.clone())); }
-                }
+                continue;
+            }
+            let have = mine.iter().find(|m| m.key == key);
+            match (have, site) {
+                (Some(m), mods::Site::Thunderstore(_)) if m.version == p.version => { let b = ui.button(r, "Grafted"); ui.set_enabled(b, false); }
+                (Some(_), mods::Site::GameBanana(_)) => { let b = ui.button(r, "Grafted"); ui.set_enabled(b, false); }
+                (Some(_), _) => { self.button(ui, r, "Update", ButtonStyle::Normal, Action::UpdateMod(key)); }
+                (None, mods::Site::Thunderstore(_)) => { self.button(ui, r, "Graft", ButtonStyle::Primary, Action::GraftMod(p.full_name.clone())); }
+                (None, mods::Site::GameBanana(_)) => { self.button(ui, r, "Graft", ButtonStyle::Primary, Action::GraftLink(p.source.page())); }
             }
         }
     }
@@ -753,8 +767,8 @@ impl Sexport {
 
     /// Asks for the game's Thunderstore list unless it is here or on its way.
     fn load_mods(&self, id: &str) -> Vec<Do> {
-        if mods::home(id).community.is_none() || self.mod_lists.contains_key(id) || self.queue.busy(&job::list_job_id(id)) { return Vec::new(); }
-        vec![Do::LoadMods(id.into())]
+        let missing = mods::sites(id).iter().any(|s| { let l = job::list_job_id(id, s); !self.mod_lists.contains_key(&l) && !self.queue.busy(&l) });
+        if missing { vec![Do::LoadMods(id.into())] } else { Vec::new() }
     }
 
     /// The mod `key` of the open game's page.
@@ -811,14 +825,10 @@ impl Sexport {
             Action::Mods(id) => self.open(ui, Page::Mods(id)),
             Action::LoadMods(id) => vec![Do::LoadMods(id)],
             Action::GraftMod(package) => match self.game_id() { Some(game) => vec![Do::GraftMod { game, package }], None => Vec::new() },
-            Action::AddModGitHub => {
+            Action::GraftLink(link) => match self.game_id() { Some(game) => vec![Do::AddMod { game, link }], None => Vec::new() },
+            Action::AddMod => {
                 let Some(g) = self.game_id() else { return Vec::new() };
-                self.asking_mod_repo = Some((ui.prompt("Add a Mod from GitHub", "The mod's GitHub address or owner/name. Sexport grafts the mod file from its newest release:", ""), g));
-                Vec::new()
-            }
-            Action::AddModUrl => {
-                let Some(g) = self.game_id() else { return Vec::new() };
-                self.asking_mod_url = Some((ui.prompt("Add a Mod from an Address", "The https address of the mod's file (a zip, 7z or the mod file itself):", "https://"), g));
+                self.asking_mod_link = Some((ui.prompt("Add a Mod", "A link to the mod on GameBanana, Nexus Mods, Thunderstore or GitHub, a Nexus Mods \"Mod Manager Download\" (nxm://) link, a GitHub owner/name, or the https address of the mod's file:", ""), g));
                 Vec::new()
             }
             Action::UpdateMod(key) => match self.mod_of(&key) { Some((g, m)) => self.update_mod(&g, &m.key), None => Vec::new() },
@@ -921,26 +931,15 @@ impl Sexport {
                     let title = repo.rsplit('/').next().unwrap_or(&repo).to_string();
                     return vec![Do::Graft { id, title, repo }];
                 }
-                if let Some((dd, game)) = self.asking_mod_repo.take() {
-                    if dd != *d { self.asking_mod_repo = Some((dd, game)); }
+                if let Some((dd, game)) = self.asking_mod_link.take() {
+                    if dd != *d { self.asking_mod_link = Some((dd, game)); }
                     else {
                         let DialogValue::Text(t) = v else { return Vec::new() };
-                        return match crate::release::repo_of(t) {
-                            Some(repo) => vec![Do::ModFromGitHub { game, repo }],
-                            None => { ui.message("That isn't a GitHub project", "Give its address (https://github.com/owner/name) or owner/name.", &["OK"], 0, 0); Vec::new() }
-                        };
-                    }
-                }
-                if let Some((dd, game)) = self.asking_mod_url.take() {
-                    if dd != *d { self.asking_mod_url = Some((dd, game)); }
-                    else {
-                        let DialogValue::Text(t) = v else { return Vec::new() };
-                        let url = t.trim();
-                        if !url.starts_with("https://") || url.len() < 12 || url.contains(char::is_whitespace) {
-                            ui.message("That address can't be used", "Give an https address of the mod's file. Plain http isn't used: anyone on the way could change the file.", &["OK"], 0, 0);
+                        if mods::parse_link(t).is_none() {
+                            ui.message("Sexport can't use that link", "Give a link to a mod on GameBanana, Nexus Mods, Thunderstore or GitHub, an nxm:// link, owner/name, or an https address of a mod file. Plain http isn't used: anyone on the way could change the file.", &["OK"], 0, 0);
                             return Vec::new();
                         }
-                        return vec![Do::ModFromUrl { game, url: url.into() }];
+                        return vec![Do::AddMod { game, link: t.trim().into() }];
                     }
                 }
                 if let Some((dd, game, key)) = self.asking_mod_prune.take() {
@@ -971,7 +970,7 @@ impl Sexport {
     /// The question Sexport waits on an answer to, if any (gates and tests answer it).
     pub fn asking(&self) -> Option<DialogId> {
         self.asking_repo.or(self.asking_prune.as_ref().map(|a| a.0)).or(self.asking_restore.as_ref().map(|a| a.0))
-            .or(self.asking_mod_repo.as_ref().map(|a| a.0)).or(self.asking_mod_url.as_ref().map(|a| a.0)).or(self.asking_mod_prune.as_ref().map(|a| a.0))
+            .or(self.asking_mod_link.as_ref().map(|a| a.0)).or(self.asking_mod_prune.as_ref().map(|a| a.0))
     }
     /// The text of the status bar, for gates.
     pub fn status_text<'a>(&self, ui: &'a Ui) -> &'a str { ui.text_of(self.status) }

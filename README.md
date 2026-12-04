@@ -22,12 +22,14 @@ keeps each game's saves backed up.
 
 ## Mods
 
-Each game has a Mods page. Mods come from Thunderstore (the game's community,
-with dependencies grafted first), from any GitHub project's newest release, or
-from any https address. Sexport records every file a mod puts down, so it can
+Each game has a Mods page that lists its Thunderstore community (dependencies
+grafted first) and its GameBanana section. "Add a Mod" takes any link: a mod on
+GameBanana, Nexus Mods, Thunderstore or GitHub, a Nexus Mods "Mod Manager
+Download" (`nxm://`) link, or any https address of a mod file. The Nexus Mods
+API key never reaches Sexport: the platform fills it into the request from the
+system keychain (Leeloo Multipass on SexOS). Sexport records every file a mod puts down, so it can
 switch a mod off (its files get `.off`), back on, update it or prune it without
-touching anything else, and two mods can never own the same file. GameBanana
-and Nexus Mods (with your key in Leeloo Multipass) come next.
+touching anything else, and two mods can never own the same file.
 
 Each platform adds a small program around these two crates. The SexOS program
 lives in the SexOS tree (`apps/sexport`), which pins this repository by commit
