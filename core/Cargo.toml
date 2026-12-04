@@ -1,0 +1,12 @@
+[package]
+name = "sexport-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sexport's portable core: the game catalog, the library, GitHub releases, downloads checked by SHA-256, safe unpacking, save backups and mods. no_std + alloc; the platform brings files and network."
+
+[dependencies]
+sex-archive.workspace = true
+sex-fetch.workspace = true
+sha2.workspace = true

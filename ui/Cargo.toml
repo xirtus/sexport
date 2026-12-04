@@ -1,0 +1,14 @@
+[package]
+name = "sexport-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sexport's window on Weft: a Steam-like library, game pages, catalog, downloads, saves and mods. The platform drives it with files, network and a window."
+
+[dependencies]
+sexport-core.workspace = true
+weft.workspace = true
+
+[dev-dependencies]
+sex-archive.workspace = true

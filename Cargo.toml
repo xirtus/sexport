@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["core", "ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/xirtus/sexport"
+
+# Sexport's shared pieces come from SexOS (github.com/Xaebia/sexos), pinned by commit.
+# Inside the SexOS tree, its root [patch."https://github.com/Xaebia/sexos"] points
+# these at its own crates/ folder, so SexOS always builds Sexport against itself.
+[workspace.dependencies]
+sexport-core = { path = "core" }
+weft = { git = "https://github.com/Xaebia/sexos", rev = "19ddf35aade74085f2faae6ccc3982fa545d380e" }
+sex-archive = { git = "https://github.com/Xaebia/sexos", rev = "19ddf35aade74085f2faae6ccc3982fa545d380e" }
+sex-fetch = { git = "https://github.com/Xaebia/sexos", rev = "19ddf35aade74085f2faae6ccc3982fa545d380e" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[profile.release]
+panic = "abort"
