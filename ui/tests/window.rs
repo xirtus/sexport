@@ -220,4 +220,19 @@ fn collections_shelves_and_game_settings() {
     assert_eq!(click(&mut s, &mut ui, "Check All for Updates"), vec![Do::UpdateAll]);
     assert_eq!(click(&mut s, &mut ui, "Storage"), vec![Do::Storage]);
     assert_eq!(s.page, Page::Storage);
+    // Cloud saves: set up from the Storage page; a plain-http address is refused.
+    click(&mut s, &mut ui, "Set Up…");
+    let d = s.asking().expect("asks where");
+    assert_eq!(s.on(&mut ui, &weft::Response::Dialog(d, weft::DialogValue::Text("http://nas/dav".into()))), vec![]);
+    click(&mut s, &mut ui, "Set Up…");
+    let d = s.asking().expect("asks where");
+    let out = s.on(&mut ui, &weft::Response::Dialog(d, weft::DialogValue::Text("github:me/saves".into())));
+    let store = sexport_ui::cloud::Store::from_text("github:me/saves").unwrap();
+    assert_eq!(out, vec![Do::CloudSetup(Some(store.clone()))]);
+    s.cloud.store = Some(store);
+    s.set_cloud(&mut ui, Some(vec![sexport_ui::cloud::Entry { game: "zelda64recomp".into(), name: "zelda64recomp-2026-12-04_10-41-07.zip".into(), size: 900, sha256: "a".repeat(64), blob: "b".repeat(40) }]), "1 saves in the cloud");
+    assert!(s.buttons(&ui).iter().any(|(_, l)| l == "Change…"));
+    s.open(&mut ui, Page::Game("zelda64recomp".into()));
+    assert_eq!(click(&mut s, &mut ui, "Download"), vec![Do::CloudDownload { id: "zelda64recomp".into(), name: "zelda64recomp-2026-12-04_10-41-07.zip".into() }]);
+    assert_eq!(click(&mut s, &mut ui, "Check Cloud"), vec![Do::CloudRefresh]);
 }

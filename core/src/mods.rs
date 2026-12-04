@@ -280,17 +280,10 @@ pub fn parse_link(text: &str) -> Option<Link> {
     t.starts_with("https://").then(|| Link::Source(Source::Url(t.into())))
 }
 
-/// A secret a request needs, which the platform fills in from the keychain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Secret {
-    /// The keychain item, by the site it is for.
-    pub item: &'static str,
-    /// The request header it goes in.
-    pub header: &'static str,
-}
+pub use crate::net::{Form, Secret};
 
 /// The person's Nexus Mods API key.
-pub const NEXUS_KEY: Secret = Secret { item: "nexusmods.com", header: "apikey" };
+pub fn nexus_key() -> Secret { Secret { item: "nexusmods.com".into(), header: "apikey", form: Form::Plain } }
 
 // ---- GameBanana -------------------------------------------------------------
 

@@ -8,6 +8,7 @@ use sexport_ui::app::{Do, Page};
 use sexport_ui::disk::{self, Disk, MemDisk};
 use sexport_ui::driver::{Driver, GameEvent, NetEvent, Platform};
 use sexport_ui::library::{self, Game, Library, Runs};
+use sexport_ui::net::{Method, Request};
 use weft::{Strings, Theme, Ui};
 
 struct Fake {
@@ -18,10 +19,11 @@ struct Fake {
     events: VecDeque<NetEvent>,
     asked: Vec<String>,
     log: Vec<String>,
+    dav: BTreeMap<String, Vec<u8>>,
 }
 
 impl Fake {
-    fn new() -> Fake { Fake { disk: MemDisk::new(), ticks: 0.into(), replies: BTreeMap::new(), events: VecDeque::new(), asked: Vec::new(), log: Vec::new() } }
+    fn new() -> Fake { Fake { disk: MemDisk::new(), ticks: 0.into(), replies: BTreeMap::new(), events: VecDeque::new(), asked: Vec::new(), log: Vec::new(), dav: BTreeMap::new() } }
     fn reply(&mut self, url: &str, body: &[u8]) { self.replies.insert(url.into(), (200, None, body.to_vec())); }
     fn redirect(&mut self, url: &str, to: &str) { self.replies.insert(url.into(), (302, Some(to.into()), Vec::new())); }
 }
@@ -31,8 +33,19 @@ impl Platform for Fake {
     fn ticks_ms(&self) -> u64 { let t = self.ticks.get() + 1; self.ticks.set(t); t }
     fn civil_ms(&self) -> u64 { 1_764_844_903_000 }
     fn log(&mut self, line: &str) { self.log.push(line.into()); }
-    fn net_start(&mut self, url: &str, _api: bool, max: usize, secret: Option<sexport_ui::mods::Secret>) -> Result<(), String> {
-        self.asked.push(match secret { Some(s) => format!("{url} [{}]", s.header), None => url.into() });
+    fn net_start(&mut self, r: &Request) -> Result<(), String> {
+        let url = r.url.as_str();
+        self.asked.push(match &r.secret { Some(s) => format!("{}{url} [{}]", if r.method == Method::Put { "PUT " } else { "" }, s.header), None => url.into() });
+        // A pretend WebDAV folder: PUT keeps the body, GET gives it back or 404.
+        if url.starts_with("https://dav.test/") {
+            let (status, body) = match r.method {
+                Method::Put => { self.dav.insert(url.into(), r.body.clone()); (201, Vec::new()) }
+                Method::Get => match self.dav.get(url) { Some(b) => (200, b.clone()), None => (404, Vec::new()) },
+            };
+            self.events = VecDeque::from([NetEvent::Head { status, location: None, length: Some(body.len() as u64) }, NetEvent::Bytes(body), NetEvent::End]);
+            return Ok(());
+        }
+        let max = r.max;
         let Some((status, location, body)) = self.replies.get(url).cloned() else { return Err(format!("no reply for {url}")) };
         if body.len() > max { return Err("too large".into()); }
         self.events = VecDeque::from([NetEvent::Pending, NetEvent::Head { status, location, length: Some(body.len() as u64) }]);
@@ -49,6 +62,16 @@ impl Platform for Fake {
     fn export(&mut self, _from: &str, _name: &str) -> Result<bool, String> { Ok(false) }
     fn show_folder(&mut self, _path: &str) -> bool { true }
     fn decode_image(&mut self, _bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> { None }
+    fn seal(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let mut data = b"SEALED:".to_vec();
+        data.extend(disk::read_all(&mut self.disk, from, 1 << 30)?);
+        disk::write_all(&mut self.disk, to, &data)
+    }
+    fn open(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let data = disk::read_all(&mut self.disk, from, 1 << 30)?;
+        let plain = data.strip_prefix(b"SEALED:").ok_or("not sealed")?;
+        disk::write_all(&mut self.disk, to, plain)
+    }
 }
 
 fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -300,4 +323,45 @@ fn check_all_for_updates_asks_for_every_game_and_mod() {
     // System games have nothing to update.
     assert!(!dr.s.queue.busy("driftspark"));
     assert!(p.log.iter().any(|l| l.starts_with("[sexport.updateall] games=1 mods=0")), "{:?}", p.log);
+}
+
+#[test]
+fn cloud_saves_go_up_sealed_on_their_own_and_come_back() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    zelda_library(&mut p);
+    let mut dr = Driver::start(&mut ui, &mut p);
+    let g = dr.s.library.get("zelda64recomp").unwrap().clone();
+    disk::mkdirs(&mut p.disk, &g.saves_folder()).unwrap();
+    disk::write_all(&mut p.disk, &disk::join(&g.saves_folder(), "slot1.sav"), b"triforce").unwrap();
+    // Set up: the list is read at once (none there yet).
+    let store = sexport_ui::cloud::Store::from_text("https://dav.test/me/saves").unwrap();
+    dr.act(&mut ui, &mut p, Do::CloudSetup(Some(store)));
+    run(&mut dr, &mut ui, &mut p);
+    assert_eq!(dr.s.cloud_list.as_deref(), Some(&[][..]));
+    assert!(p.asked.iter().any(|a| a == "https://dav.test/me/saves/sexport-saves.txt [authorization]"), "{:?}", p.asked);
+    dr.act(&mut ui, &mut p, Do::CloudAuto(true));
+    assert!(String::from_utf8(disk::read_all(&mut p.disk, sexport_ui::cloud::SETTINGS, 4096).unwrap()).unwrap().contains("auto=on"));
+    // A backup goes up on its own, sealed.
+    dr.act(&mut ui, &mut p, Do::Backup("zelda64recomp".into()));
+    run(&mut dr, &mut ui, &mut p);
+    let name = sexport_ui::saves::name_for("zelda64recomp", p.civil_ms());
+    let local = disk::read_all(&mut p.disk, &disk::join(&g.backups_folder(), &name), 1 << 20).unwrap();
+    let up = p.dav.get(&format!("https://dav.test/me/saves/sexport-zelda64recomp-{name}.sealed")).expect("uploaded").clone();
+    assert!(up.starts_with(b"SEALED:") && up[7..] == local[..], "only the sealed copy leaves the device");
+    assert_eq!(dr.s.cloud_list.as_ref().unwrap().len(), 1);
+    assert!(p.disk.list(sexport_ui::cloud::SEALED).unwrap_or_default().iter().all(|i| p.disk.list(&disk::join(sexport_ui::cloud::SEALED, &i.name)).unwrap_or_default().is_empty()), "no sealed copies left behind");
+    // On another device (here: the backup pruned), it comes back among the backups.
+    disk::remove_tree(&mut p.disk, &g.backups_folder()).unwrap();
+    dr.act(&mut ui, &mut p, Do::CloudDownload { id: "zelda64recomp".into(), name: name.clone() });
+    run(&mut dr, &mut ui, &mut p);
+    assert_eq!(disk::read_all(&mut p.disk, &disk::join(&g.backups_folder(), &name), 1 << 20).unwrap(), local);
+    assert!(p.log.iter().any(|l| l.starts_with("[sexport.cloud] op=download ok=1")), "{:?}", p.log);
+    // A file changed in the cloud is refused before it is opened.
+    disk::remove_tree(&mut p.disk, &g.backups_folder()).unwrap();
+    p.dav.insert(format!("https://dav.test/me/saves/sexport-zelda64recomp-{name}.sealed"), b"SEALED:evil".to_vec());
+    dr.act(&mut ui, &mut p, Do::CloudDownload { id: "zelda64recomp".into(), name: name.clone() });
+    run(&mut dr, &mut ui, &mut p);
+    assert!(p.disk.size(&disk::join(&g.backups_folder(), &name)).is_none());
+    assert!(dr.s.cloud_words.contains("SHA-256"), "{}", dr.s.cloud_words);
 }

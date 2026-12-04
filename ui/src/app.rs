@@ -22,6 +22,7 @@ use crate::mods::{self, Package};
 use crate::library::{self, Game, Library, Runs};
 use crate::saves::Backup;
 use crate::files::{Report, Room};
+use crate::cloud;
 
 /// What the program should do for the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +71,16 @@ pub enum Do {
     Repair(String),
     /// The Storage page opened: measure each game (`set_room`).
     Storage,
+    /// Keep save backups in this store (already checked), or None to stop.
+    CloudSetup(Option<cloud::Store>),
+    /// Upload every new backup on its own.
+    CloudAuto(bool),
+    /// Read the cloud's save list again (`set_cloud`).
+    CloudRefresh,
+    /// Seal backup `backup` of game `id` and upload it.
+    CloudUpload { id: String, backup: String },
+    /// Download save `name` of game `id` and open it among its backups.
+    CloudDownload { id: String, name: String },
     Quit,
 }
 
@@ -79,7 +90,8 @@ pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String), Storage
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(String), Cancel(String), Prune(String), Backup(String), Restore, Export, Import(String), Cover(String), Folder(String), Add, Retry(String),
     Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String),
-    UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String) }
+    UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String),
+    CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String) }
 
 /// Which games the library shows: all, favourites, or one of the person's collections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +193,14 @@ pub struct Sexport {
     pub verified: BTreeMap<String, Result<Report, String>>,
     /// The Storage page's measures, once made.
     pub rooms: Option<Vec<Room>>,
+    /// Where save backups are kept in the cloud, and whether they go up on their own.
+    pub cloud: cloud::Settings,
+    /// The cloud's saves, once read.
+    pub cloud_list: Option<Vec<cloud::Entry>>,
+    /// What the cloud last said (or is doing).
+    pub cloud_words: String,
+    asking_cloud: Option<DialogId>,
+    cloud_switch: Option<Id>,
     /// Each Thunderstore community's packages, by game id, once fetched.
     pub mod_lists: BTreeMap<String, Vec<Package>>,
     /// The mod switches on the page: (switch, mod key).
@@ -265,7 +285,7 @@ impl Sexport {
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
             asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None, asking_args: None, asking_collections: None,
-            shelf: Shelf::All, fullscreen_switch: None, verified: BTreeMap::new(), rooms: None,
+            shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
             mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
         s.cols = s.columns(ui);
         s.refresh(ui);
@@ -322,6 +342,7 @@ impl Sexport {
         self.mod_switches.clear();
         self.mod_search = None;
         self.fullscreen_switch = None;
+        self.cloud_switch = None;
         let page = self.page.clone();
         match page {
             Page::Library => self.library_page(ui),
@@ -663,6 +684,58 @@ impl Sexport {
                 self.button(ui, row, "Export…", ButtonStyle::Flat, Action::Export);
             }
             self.button(ui, row, "Import…", ButtonStyle::Flat, Action::Import(id.into()));
+            self.cloud_saves(ui, saves, id);
+        }
+    }
+
+    /// The game's saves in the cloud, under its backups.
+    fn cloud_saves(&mut self, ui: &mut Ui, card: Id, id: &str) {
+        let Some(store) = self.cloud.store.clone() else {
+            let row = ui.row(card);
+            let t = ui.text(row, "Cloud saves are off. Keep sealed copies in your own GitHub repository or WebDAV folder:", TextStyle::Caption);
+            ui.set_layout(t, Layout::default().grow(1.0));
+            self.button(ui, row, "Set Up Cloud Saves…", ButtonStyle::Flat, Action::CloudSetup);
+            return;
+        };
+        ui.text(card, "In the cloud", TextStyle::Heading);
+        ui.text(card, &alloc::format!("{} · sealed on this device first{}", store.words(), if self.cloud.auto { " · new backups go up on their own" } else { "" }), TextStyle::Caption);
+        if !self.cloud_words.is_empty() { ui.text(card, &self.cloud_words, TextStyle::Caption); }
+        match &self.cloud_list {
+            None => { ui.text(card, "Not read yet.", TextStyle::Body); }
+            Some(list) => {
+                let mine: Vec<cloud::Entry> = list.iter().filter(|e| e.game == id).take(8).cloned().collect();
+                if mine.is_empty() { ui.text(card, "No saves of this game in the cloud yet.", TextStyle::Body); }
+                for e in mine {
+                    let row = ui.row(card);
+                    let b = Backup { name: e.name.clone(), size: e.size };
+                    let here = if self.backups.iter().any(|x| x.name == e.name) { " · also on this device" } else { "" };
+                    let t = ui.text(row, &alloc::format!("{} · {}{here}", b.when(), library::size(e.size)), TextStyle::Body);
+                    ui.set_layout(t, Layout::default().grow(1.0));
+                    self.button(ui, row, "Download", ButtonStyle::Flat, Action::CloudDownload(e.name.clone()));
+                }
+            }
+        }
+        let row = ui.row(card);
+        if !self.backups.is_empty() { self.button(ui, row, "Upload to Cloud", ButtonStyle::Normal, Action::CloudUpload); }
+        self.button(ui, row, "Check Cloud", ButtonStyle::Flat, Action::CloudRefresh);
+    }
+
+    /// The Storage page's cloud card: where saves go, on their own or not.
+    fn cloud_card(&mut self, ui: &mut Ui, body: Id) {
+        let card = ui.card(body, Layout::column().gap(8.0).padding(14.0).fill_width());
+        ui.text(card, "Cloud Saves", TextStyle::Heading);
+        let row = ui.row(card);
+        let words = match &self.cloud.store {
+            Some(st) => alloc::format!("{} · each backup is sealed on this device with a key Leeloo keeps, so the storage only holds ciphertext. Sign-in: {}.", st.words(), st.key_help()),
+            None => "Off. Keep sealed copies of your save backups in storage you own: a GitHub repository (best private) or a WebDAV folder (Nextcloud, ownCloud, a NAS).".into(),
+        };
+        let t = ui.paragraph(row, &words);
+        ui.set_layout(t, Layout::default().grow(1.0));
+        self.button(ui, row, if self.cloud.store.is_some() { "Change…" } else { "Set Up…" }, ButtonStyle::Normal, Action::CloudSetup);
+        if self.cloud.store.is_some() {
+            let sw = ui.switch(card, "Upload new backups on their own", self.cloud.auto);
+            self.cloud_switch = Some(sw);
+            if !self.cloud_words.is_empty() { ui.text(card, &self.cloud_words, TextStyle::Caption); }
         }
     }
 
@@ -671,10 +744,12 @@ impl Sexport {
         let body = self.body(ui);
         let Some(rooms) = self.rooms.clone() else {
             Self::heading(ui, body, "Storage", "Measuring…");
+            self.cloud_card(ui, body);
             return;
         };
         let total: u64 = rooms.iter().map(|r| r.total()).sum();
         Self::heading(ui, body, "Storage", &alloc::format!("{} in {} games", library::size(total), rooms.len()));
+        self.cloud_card(ui, body);
         if rooms.is_empty() { ui.paragraph(body, "Games Sexport grafts, and their save backups, show here with the room they take."); return; }
         for r in &rooms {
             let row = ui.card(body, Layout::row().gap(12.0).padding(12.0).fill_width());
@@ -840,6 +915,12 @@ impl Sexport {
         self.say(ui, &msg);
     }
     /// The Storage page's measures.
+    /// The cloud's save list (None: unknown) and what it last said.
+    pub fn set_cloud(&mut self, ui: &mut Ui, list: Option<Vec<cloud::Entry>>, words: &str) {
+        if list.is_some() { self.cloud_list = list; }
+        self.cloud_words = words.into();
+        if matches!(self.page, Page::Game(_) | Page::Storage) { self.refresh(ui); }
+    }
     pub fn set_room(&mut self, ui: &mut Ui, rooms: Vec<Room>) {
         self.rooms = Some(rooms);
         if self.page == Page::Storage { self.refresh(ui); }
@@ -970,6 +1051,14 @@ impl Sexport {
                 self.asking_collections = Some((ui.prompt("Collections", "The collections this game is in, separated by commas. A new name makes a new collection:", &now), id));
                 Vec::new()
             }
+            Action::CloudSetup => {
+                let now = self.cloud.store.as_ref().map(|s| s.to_text()).unwrap_or_default();
+                self.asking_cloud = Some(ui.prompt("Cloud Saves", "Where sealed save backups go: github:owner/name (optionally @branch and /folder) for a GitHub repository, or the https address of a WebDAV folder. Leave it empty to stop. The sign-in comes from Settings → Keychain.", &now));
+                Vec::new()
+            }
+            Action::CloudRefresh => vec![Do::CloudRefresh],
+            Action::CloudUpload => match (self.game_id(), self.selected_backup(ui)) { (Some(id), Some(backup)) => vec![Do::CloudUpload { id, backup }], _ => Vec::new() },
+            Action::CloudDownload(name) => match self.game_id() { Some(id) => vec![Do::CloudDownload { id, name }], None => Vec::new() },
             Action::Add => { self.asking_repo = Some(ui.prompt("Add a Game from GitHub", "The project's GitHub address or owner/name, for example Zelda64Recomp/Zelda64Recomp:", "")); Vec::new() }
         }
     }
@@ -1021,6 +1110,7 @@ impl Sexport {
                 self.fill_side(ui);
                 vec![Do::SaveLibrary]
             }
+            Response::Toggled(id, on) if Some(*id) == self.cloud_switch => vec![Do::CloudAuto(*on)],
             Response::Toggled(id, on) if Some(*id) == self.fullscreen_switch => {
                 let Some(gid) = self.game_id() else { return Vec::new() };
                 if let Some(g) = self.library.get_mut(&gid) { g.prefs.fullscreen = *on; }
@@ -1076,6 +1166,17 @@ impl Sexport {
                         return vec![Do::AddMod { game, link: t.trim().into() }];
                     }
                 }
+                if let Some(dd) = self.asking_cloud.take() {
+                    if dd != *d { self.asking_cloud = Some(dd); }
+                    else {
+                        let DialogValue::Text(t) = v else { return Vec::new() };
+                        if t.trim().is_empty() { return vec![Do::CloudSetup(None)]; }
+                        return match cloud::Store::from_text(t) {
+                            Ok(st) => vec![Do::CloudSetup(Some(st))],
+                            Err(e) => { ui.message("Sexport can't use that place", &e, &["OK"], 0, 0); Vec::new() }
+                        };
+                    }
+                }
                 if let Some((dd, id)) = self.asking_args.take() {
                     if dd != *d { self.asking_args = Some((dd, id)); }
                     else {
@@ -1128,7 +1229,7 @@ impl Sexport {
     pub fn asking(&self) -> Option<DialogId> {
         self.asking_repo.or(self.asking_prune.as_ref().map(|a| a.0)).or(self.asking_restore.as_ref().map(|a| a.0))
             .or(self.asking_mod_link.as_ref().map(|a| a.0)).or(self.asking_mod_prune.as_ref().map(|a| a.0))
-            .or(self.asking_args.as_ref().map(|a| a.0)).or(self.asking_collections.as_ref().map(|a| a.0))
+            .or(self.asking_args.as_ref().map(|a| a.0)).or(self.asking_collections.as_ref().map(|a| a.0)).or(self.asking_cloud)
     }
     /// The text of the status bar, for gates.
     pub fn status_text<'a>(&self, ui: &'a Ui) -> &'a str { ui.text_of(self.status) }
