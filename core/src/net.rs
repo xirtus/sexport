@@ -21,6 +21,8 @@ pub enum Form {
     Bearer,
     /// `Basic base64(VALUE)`, the value being `user:password` (WebDAV).
     Basic,
+    /// Not a header: `&HEADER=VALUE` added to the address's query (Steam's `key=`).
+    Query,
 }
 
 /// A secret a request needs, which the platform fills in from the keychain (Leeloo
@@ -29,7 +31,7 @@ pub enum Form {
 pub struct Secret {
     /// The keychain item, by the site it is for.
     pub item: String,
-    /// The request header it goes in.
+    /// The request header it goes in (for [`Form::Query`], the query's name).
     pub header: &'static str,
     pub form: Form,
 }

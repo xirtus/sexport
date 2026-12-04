@@ -20,10 +20,12 @@ struct Fake {
     asked: Vec<String>,
     log: Vec<String>,
     dav: BTreeMap<String, Vec<u8>>,
+    /// What the Open box gives next.
+    pick: Option<Vec<u8>>,
 }
 
 impl Fake {
-    fn new() -> Fake { Fake { disk: MemDisk::new(), ticks: 0.into(), replies: BTreeMap::new(), events: VecDeque::new(), asked: Vec::new(), log: Vec::new(), dav: BTreeMap::new() } }
+    fn new() -> Fake { Fake { disk: MemDisk::new(), ticks: 0.into(), replies: BTreeMap::new(), events: VecDeque::new(), asked: Vec::new(), log: Vec::new(), dav: BTreeMap::new(), pick: None } }
     fn reply(&mut self, url: &str, body: &[u8]) { self.replies.insert(url.into(), (200, None, body.to_vec())); }
     fn redirect(&mut self, url: &str, to: &str) { self.replies.insert(url.into(), (302, Some(to.into()), Vec::new())); }
 }
@@ -58,7 +60,9 @@ impl Platform for Fake {
     fn net_quiet(&self) -> bool { false }
     fn launch(&mut self, _g: &Game, path: &str) -> Result<(), String> { self.log.push(format!("launch {path}")); Ok(()) }
     fn game_event(&mut self) -> Option<GameEvent> { Some(GameEvent::Ended) }
-    fn import(&mut self, _to: &str, _max: u64) -> Result<bool, String> { Ok(false) }
+    fn import(&mut self, to: &str, _max: u64) -> Result<bool, String> {
+        match self.pick.take() { Some(b) => disk::write_all(&mut self.disk, to, &b).map(|_| true), None => Ok(false) }
+    }
     fn export(&mut self, _from: &str, _name: &str) -> Result<bool, String> { Ok(false) }
     fn show_folder(&mut self, _path: &str) -> bool { true }
     fn decode_image(&mut self, _bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> { None }
@@ -402,4 +406,26 @@ fn games_from_another_device_graft_with_their_mods_and_settings() {
     let text = String::from_utf8(disk::read_all(&mut p.disk, sexport_ui::sync::SYNC, 1 << 20).unwrap()).unwrap();
     assert!(!text.contains("id=c"));
     assert!(text.contains("id=b"));
+}
+
+#[test]
+fn steam_and_epic_libraries_show_beside_sexports_own() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    let mut dr = Driver::start(&mut ui, &mut p);
+    p.reply("https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/?vanityurl=me", br#"{"response":{"steamid":"76561197960287930","success":1}}"#);
+    p.reply("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?steamid=76561197960287930&include_appinfo=1&include_played_free_games=1&format=json",
+        br#"{"response":{"game_count":1,"games":[{"appid":620,"name":"Portal 2","playtime_forever":754}]}}"#);
+    dr.act(&mut ui, &mut p, Do::SteamConnect(sexport_ui::stores::SteamAccount::Vanity("me".into())));
+    run(&mut dr, &mut ui, &mut p);
+    assert!(p.asked.iter().any(|a| a.ends_with("vanityurl=me [key]")), "the key goes from the keychain: {:?}", p.asked);
+    assert_eq!(dr.s.steam_id, Some(76561197960287930));
+    assert_eq!(dr.s.owned.len(), 1);
+    p.pick = Some(br#"[{"app_name":"Sugar","app_title":"Celeste","metadata":{}}]"#.to_vec());
+    dr.act(&mut ui, &mut p, Do::EpicImport);
+    assert_eq!(dr.s.owned.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Celeste", "Portal 2"]);
+    // Both come back at the next start, with the account.
+    let dr = Driver::start(&mut ui, &mut p);
+    assert_eq!((dr.s.owned.len(), dr.s.steam_id), (2, Some(76561197960287930)));
+    assert!(p.disk.size("/data/sexport/epic-import.json").is_none());
 }

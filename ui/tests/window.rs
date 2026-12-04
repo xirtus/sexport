@@ -235,4 +235,12 @@ fn collections_shelves_and_game_settings() {
     s.open(&mut ui, Page::Game("zelda64recomp".into()));
     assert_eq!(click(&mut s, &mut ui, "Download"), vec![Do::CloudDownload { id: "zelda64recomp".into(), name: "zelda64recomp-2026-12-04_10-41-07.zip".into() }]);
     assert_eq!(click(&mut s, &mut ui, "Check Cloud"), vec![Do::CloudRefresh]);
+    // Steam & Epic: connect asks for the account; a bad one is refused.
+    s.open(&mut ui, Page::Library);
+    click(&mut s, &mut ui, "Steam & Epic");
+    assert_eq!(s.page, Page::Owned);
+    click(&mut s, &mut ui, "Connect Steam…");
+    let d = s.asking().expect("asks for the account");
+    assert_eq!(s.on(&mut ui, &weft::Response::Dialog(d, weft::DialogValue::Text("https://steamcommunity.com/profiles/76561197960287930".into()))), vec![Do::SteamConnect(sexport_ui::stores::SteamAccount::Id(76561197960287930))]);
+    assert_eq!(click(&mut s, &mut ui, "Import Epic Library…"), vec![Do::EpicImport]);
 }

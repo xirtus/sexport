@@ -23,6 +23,7 @@ use crate::library::{self, Game, Library, Runs};
 use crate::saves::Backup;
 use crate::files::{Report, Room};
 use crate::cloud;
+use crate::stores;
 
 /// What the program should do for the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +80,12 @@ pub enum Do {
     CloudRefresh,
     /// Seal backup `backup` of game `id` and upload it.
     CloudUpload { id: String, backup: String },
+    /// Fetch the Steam library of this account (and remember it).
+    SteamConnect(stores::SteamAccount),
+    /// Fetch the Steam library again.
+    SteamRefresh,
+    /// Read an Epic library file the person picks (Legendary or Heroic).
+    EpicImport,
     /// Graft a game listed by another of the person's devices, with its mods.
     GraftElsewhere(String),
     /// Stop offering a game from another device.
@@ -89,13 +96,14 @@ pub enum Do {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String), Storage }
+pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String), Storage, Owned }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(String), Cancel(String), Prune(String), Backup(String), Restore, Export, Import(String), Cover(String), Folder(String), Add, Retry(String),
     Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String),
     UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String),
-    CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String), GraftElsewhere(String), Forget(String) }
+    CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String), GraftElsewhere(String), Forget(String),
+    SteamConnect, SteamRefresh, EpicImport }
 
 /// Which games the library shows: all, favourites, or one of the person's collections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +205,13 @@ pub struct Sexport {
     pub verified: BTreeMap<String, Result<Report, String>>,
     /// The Storage page's measures, once made.
     pub rooms: Option<Vec<Room>>,
+    /// Games owned on Steam and Epic.
+    pub owned: Vec<stores::Owned>,
+    /// The Steam account the list is for.
+    pub steam_id: Option<u64>,
+    /// What fetching or importing last said.
+    pub owned_words: String,
+    asking_steam: Option<DialogId>,
     /// Games another of the person's devices has and this one doesn't (with their mods).
     pub elsewhere: Library,
     /// Where save backups are kept in the cloud, and whether they go up on their own.
@@ -235,6 +250,7 @@ impl Sexport {
         cmd(ui, "sexport.catalog", "Catalog", Some("Ctrl+2"), None);
         cmd(ui, "sexport.downloads", "Downloads", Some("Ctrl+3"), None);
         cmd(ui, "sexport.storage", "Storage", Some("Ctrl+4"), Some("disk"));
+        cmd(ui, "sexport.owned", "Steam & Epic Games", Some("Ctrl+5"), None);
         cmd(ui, "sexport.updateall", "Check All for Updates", Some("Shift+F5"), Some("refresh"));
         cmd(ui, "sexport.verify", "Verify Files", None, None);
         cmd(ui, "sexport.find", "Find a Game", Some("Ctrl+F"), Some("search"));
@@ -252,7 +268,7 @@ impl Sexport {
         ui.set_layout(root, Layout::column());
         ui.menubar(root, vec![
             Menu::new("File").command("sexport.add").command("sexport.import").separator().command("sexport.quit"),
-            Menu::new("View").command("sexport.library").command("sexport.catalog").command("sexport.downloads").command("sexport.storage").separator().command("sexport.find").command("sexport.bigpicture").separator().command("weft.palette"),
+            Menu::new("View").command("sexport.library").command("sexport.catalog").command("sexport.downloads").command("sexport.storage").command("sexport.owned").separator().command("sexport.find").command("sexport.bigpicture").separator().command("weft.palette"),
             Menu::new("Game").command("sexport.play").command("sexport.update").command("sexport.updateall").command("sexport.verify").command("sexport.backup").command("sexport.favourite").separator().command("sexport.cover").command("sexport.folder").separator().command("sexport.prune"),
             Menu::new("Help").command("sexport.about"),
         ]);
@@ -291,7 +307,7 @@ impl Sexport {
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
             asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None, asking_args: None, asking_collections: None,
-            shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), elsewhere: Library::default(), cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
+            shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), elsewhere: Library::default(), owned: Vec::new(), steam_id: None, owned_words: String::new(), asking_steam: None, cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
             mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
         s.cols = s.columns(ui);
         s.refresh(ui);
@@ -326,7 +342,7 @@ impl Sexport {
     pub fn refresh(&mut self, ui: &mut Ui) {
         self.fill_side(ui);
         for (b, p) in &self.nav {
-            let here = match (&self.page, p) { (Page::Game(_) | Page::Mods(_) | Page::Storage, Page::Library) => true, (a, b) => a == b };
+            let here = match (&self.page, p) { (Page::Game(_) | Page::Mods(_) | Page::Storage | Page::Owned, Page::Library) => true, (a, b) => a == b };
             ui.set_button_style(*b, if here { ButtonStyle::Primary } else { ButtonStyle::Flat });
         }
         let on_game = matches!(self.page, Page::Game(_));
@@ -357,6 +373,7 @@ impl Sexport {
             Page::Game(id) => self.game_page(ui, &id),
             Page::Mods(id) => self.mods_page(ui, &id),
             Page::Storage => self.storage_page(ui),
+            Page::Owned => self.owned_page(ui),
         }
         self.status_line(ui);
     }
@@ -449,6 +466,7 @@ impl Sexport {
         ui.group(bar, Layout::row().grow(1.0));
         let n_updatable = self.library.games.iter().filter(|g| !g.is_system() && !g.repo.is_empty()).count();
         if n_updatable > 0 { self.button(ui, bar, "Check All for Updates", ButtonStyle::Flat, Action::UpdateAll); }
+        self.button(ui, bar, "Steam & Epic", ButtonStyle::Flat, Action::Nav(Page::Owned));
         self.button(ui, bar, "Storage", ButtonStyle::Flat, Action::Nav(Page::Storage));
         self.elsewhere_card(ui, body);
         // The last game played, large, first: as Steam's "Continue playing".
@@ -695,6 +713,42 @@ impl Sexport {
         }
     }
 
+    /// The games the person owns on Steam and Epic.
+    fn owned_page(&mut self, ui: &mut Ui) {
+        let body = self.body(ui);
+        let q = self.query(ui);
+        let games: Vec<stores::Owned> = self.owned.iter().filter(|o| Self::matches(&q, &o.title, o.shop.name())).cloned().collect();
+        let count = |shop| self.owned.iter().filter(|o| o.shop == shop).count();
+        Self::heading(ui, body, "Steam & Epic", &alloc::format!("{} on Steam · {} on Epic", count(stores::Shop::Steam), count(stores::Shop::Epic)));
+        let row = ui.group(body, Layout::row().gap(14.0).fill_width());
+        let steam = ui.card(row, Layout::column().gap(8.0).padding(14.0).grow(1.0));
+        ui.text(steam, "Steam", TextStyle::Heading);
+        match self.steam_id {
+            Some(id) => { ui.text(steam, &alloc::format!("Account {id}"), TextStyle::Body); }
+            None => { ui.paragraph(steam, "Your games and play time, from Steam's Web API with your own key (steamcommunity.com/dev/apikey) kept in Settings → Keychain as steampowered.com."); }
+        }
+        let b = ui.row(steam);
+        if self.steam_id.is_some() {
+            self.button(ui, b, "Refresh", ButtonStyle::Normal, Action::SteamRefresh);
+            self.button(ui, b, "Change…", ButtonStyle::Flat, Action::SteamConnect);
+        } else { self.button(ui, b, "Connect Steam…", ButtonStyle::Primary, Action::SteamConnect); }
+        let epic = ui.card(row, Layout::column().gap(8.0).padding(14.0).grow(1.0));
+        ui.text(epic, "Epic Games", TextStyle::Heading);
+        ui.paragraph(epic, "Epic offers no library API: pick the list Legendary makes (legendary list --json) or Heroic's legendary_library.json.");
+        let b = ui.row(epic);
+        self.button(ui, b, "Import Epic Library…", ButtonStyle::Normal, Action::EpicImport);
+        if !self.owned_words.is_empty() { ui.text(body, &self.owned_words, TextStyle::Caption); }
+        if games.is_empty() {
+            if !self.owned.is_empty() { ui.paragraph(body, "No owned game matches the search."); }
+            return;
+        }
+        ui.text(body, "These run through Crossdress; Sexton, its gaming layer, is coming.", TextStyle::Caption);
+        let rows: Vec<Vec<String>> = games.iter().map(|o| vec![o.title.clone(), o.shop.name().into(), o.played()]).collect();
+        let list = ui.list_with(body, Box::new(Rows(rows)), vec![weft::Column::new("Game", 360.0), weft::Column::new("Store", 90.0), weft::Column::new("Play time", 120.0).right()]);
+        ui.set_layout(list, Layout::default().fill_width().height((games.len().min(18) as f32 + 1.0) * ui.theme().row_height() + 8.0));
+        ui.set_label(list, "Games owned on Steam and Epic");
+    }
+
     /// Games from the person's other devices (through Leeloo Passport), ready to graft.
     fn elsewhere_card(&mut self, ui: &mut Ui, body: Id) {
         if self.elsewhere.games.is_empty() { return; }
@@ -939,6 +993,12 @@ impl Sexport {
         self.say(ui, &msg);
     }
     /// The Storage page's measures.
+    /// The owned games (None: unchanged) and what fetching said.
+    pub fn set_owned(&mut self, ui: &mut Ui, list: Option<Vec<stores::Owned>>, words: &str) {
+        if let Some(l) = list { self.owned = l; }
+        self.owned_words = words.into();
+        if self.page == Page::Owned { self.refresh(ui); }
+    }
     /// The cloud's save list (None: unknown) and what it last said.
     pub fn set_cloud(&mut self, ui: &mut Ui, list: Option<Vec<cloud::Entry>>, words: &str) {
         if list.is_some() { self.cloud_list = list; }
@@ -1082,6 +1142,13 @@ impl Sexport {
             }
             Action::CloudRefresh => vec![Do::CloudRefresh],
             Action::GraftElsewhere(id) => vec![Do::GraftElsewhere(id)],
+            Action::SteamConnect => {
+                let now = self.steam_id.map(|n| n.to_string()).unwrap_or_default();
+                self.asking_steam = Some(ui.prompt("Connect Steam", "Your Steam profile's address (steamcommunity.com/id/… or /profiles/…), its custom name, or your SteamID64:", &now));
+                Vec::new()
+            }
+            Action::SteamRefresh => vec![Do::SteamRefresh],
+            Action::EpicImport => vec![Do::EpicImport],
             Action::Forget(id) => vec![Do::Forget(id)],
             Action::CloudUpload => match (self.game_id(), self.selected_backup(ui)) { (Some(id), Some(backup)) => vec![Do::CloudUpload { id, backup }], _ => Vec::new() },
             Action::CloudDownload(name) => match self.game_id() { Some(id) => vec![Do::CloudDownload { id, name }], None => Vec::new() },
@@ -1096,6 +1163,7 @@ impl Sexport {
             ("sexport.catalog", _) => self.open(ui, Page::Catalog),
             ("sexport.downloads", _) => self.open(ui, Page::Downloads),
             ("sexport.storage", _) => self.open(ui, Page::Storage),
+            ("sexport.owned", _) => self.open(ui, Page::Owned),
             ("sexport.updateall", _) => vec![Do::UpdateAll],
             ("sexport.verify", Some(id)) => vec![Do::Verify(id)],
             ("sexport.find", _) => { ui.focus(Some(self.search)); Vec::new() }
@@ -1192,6 +1260,16 @@ impl Sexport {
                         return vec![Do::AddMod { game, link: t.trim().into() }];
                     }
                 }
+                if let Some(dd) = self.asking_steam.take() {
+                    if dd != *d { self.asking_steam = Some(dd); }
+                    else {
+                        let DialogValue::Text(t) = v else { return Vec::new() };
+                        return match stores::SteamAccount::from_text(t) {
+                            Ok(a) => vec![Do::SteamConnect(a)],
+                            Err(e) => { ui.message("Sexport can't find that account", &e, &["OK"], 0, 0); Vec::new() }
+                        };
+                    }
+                }
                 if let Some(dd) = self.asking_cloud.take() {
                     if dd != *d { self.asking_cloud = Some(dd); }
                     else {
@@ -1255,7 +1333,7 @@ impl Sexport {
     pub fn asking(&self) -> Option<DialogId> {
         self.asking_repo.or(self.asking_prune.as_ref().map(|a| a.0)).or(self.asking_restore.as_ref().map(|a| a.0))
             .or(self.asking_mod_link.as_ref().map(|a| a.0)).or(self.asking_mod_prune.as_ref().map(|a| a.0))
-            .or(self.asking_args.as_ref().map(|a| a.0)).or(self.asking_collections.as_ref().map(|a| a.0)).or(self.asking_cloud)
+            .or(self.asking_args.as_ref().map(|a| a.0)).or(self.asking_collections.as_ref().map(|a| a.0)).or(self.asking_cloud).or(self.asking_steam)
     }
     /// The text of the status bar, for gates.
     pub fn status_text<'a>(&self, ui: &'a Ui) -> &'a str { ui.text_of(self.status) }
