@@ -4,8 +4,8 @@
 //! (SexOS's `apps/sexport`, later the desktop programs) implements [`Platform`] —
 //! files, the network, starting a game, the system's Open and Save boxes — and runs
 //! its event loop around [`Driver`].
-use alloc::collections::BTreeSet;
-use alloc::string::String;
+use alloc::collections::{BTreeSet, VecDeque};
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use weft::Ui;
@@ -15,7 +15,7 @@ use crate::disk::{self, Disk};
 use crate::job::{self, Job, Step, Target, Want};
 use crate::library::{self, Game, Runs};
 use crate::release::Build;
-use crate::{files, mods, saves, unpack, verify};
+use crate::{cloud, files, mods, net, saves, unpack, verify};
 
 /// One piece of news from a network exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,12 +45,12 @@ pub trait Platform {
     fn civil_ms(&self) -> u64;
     /// A line for the system log (gates read these).
     fn log(&mut self, line: &str);
-    /// Starts a GET of `url`. `api`: a JSON API (GitHub's headers go with it).
-    /// At most `max` body bytes. One exchange at a time. `secret`: a header whose
-    /// value the platform fills in from the system keychain (Leeloo Multipass on
-    /// SexOS); Sexport never sees it. Without that keychain, refuse with words
-    /// that say so.
-    fn net_start(&mut self, url: &str, api: bool, max: usize, secret: Option<mods::Secret>) -> Result<(), String>;
+    /// Starts an exchange ([`net::Request`]: GET or PUT, at most `max` reply body
+    /// bytes, `api` for GitHub's JSON headers). One exchange at a time. `secret`: a
+    /// header whose value the platform fills in from the system keychain (Leeloo
+    /// Multipass on SexOS); Sexport never sees it. Without that keychain, refuse with
+    /// words that say so.
+    fn net_start(&mut self, r: &net::Request) -> Result<(), String>;
     fn net_poll(&mut self) -> NetEvent;
     fn net_cancel(&mut self);
     /// True when the exchange has had nothing for a while: let the window have a turn.
@@ -67,9 +67,18 @@ pub trait Platform {
     fn show_folder(&mut self, path: &str) -> bool;
     /// Decodes a picture: (width, height, 0xAARRGGBB pixels).
     fn decode_image(&mut self, bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)>;
+    /// Seals file `from` into `to` with a key the system keychain keeps for Sexport
+    /// (never shown to it), for cloud saves. Refuse when there is no keychain.
+    fn seal(&mut self, from: &str, to: &str) -> Result<(), String>;
+    /// Opens what [`Platform::seal`] made (on this device or another of the person's).
+    fn open(&mut self, from: &str, to: &str) -> Result<(), String>;
 }
 
-enum Net { Idle, Fetch { status: u16, body: Vec<u8> }, Download { part: String, head: bool } }
+enum Net { Idle, Fetch { status: u16, body: Vec<u8> }, Download { part: String, head: bool }, Cloud { status: u16, body: Vec<u8>, max: usize } }
+
+/// A cloud operation waiting its turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloudWant { Refresh, Upload { game: String, name: String }, Download { game: String, name: String } }
 
 struct Playing { id: String, since: u64, started: bool }
 
@@ -79,6 +88,8 @@ pub struct Driver {
     playing: Option<Playing>,
     last_words: String,
     last_tick: u64,
+    cloud: Option<cloud::Task>,
+    cloud_next: VecDeque<CloudWant>,
 }
 
 /// Where a job's download is kept while it comes in.
@@ -94,15 +105,19 @@ impl Driver {
         let lib = crate::with_system_games(library::Library::parse(&text));
         // A download cut off by a reboot starts again from the beginning.
         if let Ok(items) = d.list(library::DOWNLOADS) { for i in items { let _ = disk::remove_tree(d, &disk::join(library::DOWNLOADS, &i.name)); } }
-        let s = Sexport::build(ui, lib);
-        let mut dr = Driver { s, net: Net::Idle, playing: None, last_words: String::new(), last_tick: 0 };
+        let settings = disk::read_all(d, cloud::SETTINGS, 64 << 10).map(|b| cloud::Settings::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        // A sealed copy cut off on its way is of no use.
+        let _ = disk::remove_tree(d, cloud::SEALED);
+        let mut s = Sexport::build(ui, lib);
+        s.cloud = settings;
+        let mut dr = Driver { s, net: Net::Idle, playing: None, last_words: String::new(), last_tick: 0, cloud: None, cloud_next: VecDeque::new() };
         let ids: Vec<String> = dr.s.library.games.iter().map(|g| g.id.clone()).collect();
         for id in ids { dr.load_cover(ui, p, &id); }
         dr
     }
 
-    /// Something is downloading: the loop should come back soon.
-    pub fn busy(&self) -> bool { self.s.queue.active().is_some() }
+    /// Something is downloading or going to the cloud: the loop should come back soon.
+    pub fn busy(&self) -> bool { self.s.queue.active().is_some() || self.cloud.is_some() || !self.cloud_next.is_empty() }
     pub fn playing(&self) -> bool { self.playing.is_some() }
     /// The active job waits to be unpacked: present the window ("Unpacking…") first,
     /// then call [`Driver::unpack`].
@@ -116,7 +131,11 @@ impl Driver {
     /// One turn of the loop: the downloads move on (a few network steps at most, so the
     /// window stays quick) and the running game's news comes in.
     pub fn tick(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
-        if self.busy() && !self.wants_unpack() {
+        let jobs = self.s.queue.active().is_some();
+        // A cloud exchange under way finishes first; otherwise the cloud waits for the downloads.
+        if matches!(self.net, Net::Cloud { .. }) || (!jobs && (self.cloud.is_some() || !self.cloud_next.is_empty())) {
+            self.cloud_pump(ui, p);
+        } else if jobs && !self.wants_unpack() {
             let stepped = self.pump(p);
             self.after_step(ui, p, stepped);
         }
@@ -166,13 +185,13 @@ impl Driver {
                         Want::Fetch(url) => {
                             let max = self.job().map_or(job::API_MAX, |j| j.fetch_max());
                             let secret = self.job().and_then(|j| j.secret());
-                            match p.net_start(&url, true, max, secret) { Ok(()) => self.net = Net::Fetch { status: 0, body: Vec::new() }, Err(e) => { self.fail(p, e); break; } }
+                            match p.net_start(&net::Request::get(&url, true, max).with(secret)) { Ok(()) => self.net = Net::Fetch { status: 0, body: Vec::new() }, Err(e) => { self.fail(p, e); break; } }
                         }
                         Want::Download { url, max } => {
                             let part = part_of(&self.job().map(|j| j.id.clone()).unwrap_or_default());
                             let made = disk::mkdirs(p.disk(), library::DOWNLOADS).and_then(|_| p.disk().create(&part));
                             if let Err(e) = made { self.fail(p, e); break; }
-                            match p.net_start(&url, false, max as usize + 4096, None) { Ok(()) => self.net = Net::Download { part, head: false }, Err(e) => { self.fail(p, e); break; } }
+                            match p.net_start(&net::Request::get(&url, false, max as usize + 4096)) { Ok(()) => self.net = Net::Download { part, head: false }, Err(e) => { self.fail(p, e); break; } }
                         }
                         Want::Unpack | Want::Nothing => break,
                     }
@@ -189,6 +208,7 @@ impl Driver {
                     NetEvent::End => { if let Some(j) = self.job() { j.fetched(status, &body); } }
                     NetEvent::Failed(e) => self.fail(p, e),
                 },
+                Net::Cloud { .. } => break,
                 Net::Download { part, head } => match p.net_poll() {
                     NetEvent::Pending => { self.net = Net::Download { part, head }; if p.net_quiet() { break; } }
                     NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); if let Some(j) = self.job() { j.redirect(&l); } }
@@ -340,7 +360,11 @@ impl Driver {
         let r = saves::backup(p.disk(), &g.saves_folder(), &zip, (now / 1000) as i64);
         match &r {
             Ok(0) => if say { self.s.say(ui, "No saves to back up yet") },
-            Ok(n) => { p.log(&alloc::format!("[sexport.backup] id={} files={}", g.id, n)); if say { self.s.say(ui, &alloc::format!("Backed up {n} save files")); } }
+            Ok(n) => {
+                p.log(&alloc::format!("[sexport.backup] id={} files={}", g.id, n));
+                if say { self.s.say(ui, &alloc::format!("Backed up {n} save files")); }
+                if self.s.cloud.auto && self.s.cloud.store.is_some() { self.cloud_next.push_back(CloudWant::Upload { game: g.id.clone(), name: saves::name_for(&g.id, now) }); }
+            }
             Err(e) => { p.log(&alloc::format!("[sexport.backup.failed] id={}", g.id)); self.s.say(ui, &alloc::format!("Backup failed: {e}")); }
         }
         self.list_backups(ui, p, &g.id);
@@ -483,7 +507,26 @@ impl Driver {
                 let f = g.folder();
                 if !p.show_folder(&f) { self.s.say(ui, &alloc::format!("The game's files are in {f}")); }
             }
-            Do::Opened(id) => self.list_backups(ui, p, &id),
+            Do::Opened(id) => {
+                self.list_backups(ui, p, &id);
+                if self.s.cloud.store.is_some() && self.s.cloud_list.is_none() && !self.cloud_next.contains(&CloudWant::Refresh) && self.cloud.is_none() { self.cloud_next.push_back(CloudWant::Refresh); }
+            }
+            Do::CloudSetup(store) => {
+                p.log(&alloc::format!("[sexport.cloud.setup] on={}", store.is_some() as u8));
+                self.s.cloud.store = store;
+                if self.s.cloud.store.is_none() { self.s.cloud.auto = false; }
+                self.cloud_next.clear();
+                self.s.cloud_list = None;
+                self.save_cloud(p);
+                let words = match &self.s.cloud.store { Some(st) => alloc::format!("Cloud saves go to {}. Sign-in: {}.", st.words(), st.key_help()), None => "Cloud saves are off".into() };
+                self.s.set_cloud(ui, None, "");
+                self.s.say(ui, &words);
+                if self.s.cloud.store.is_some() { self.cloud_next.push_back(CloudWant::Refresh); }
+            }
+            Do::CloudAuto(on) => { self.s.cloud.auto = on && self.s.cloud.store.is_some(); self.save_cloud(p); }
+            Do::CloudRefresh => { if !self.cloud_next.contains(&CloudWant::Refresh) { self.cloud_next.push_back(CloudWant::Refresh); } }
+            Do::CloudUpload { id, backup } => { self.cloud_next.push_back(CloudWant::Upload { game: id, name: backup }); }
+            Do::CloudDownload { id, name } => { self.cloud_next.push_back(CloudWant::Download { game: id, name }); }
             Do::UpdateAll => {
                 let games: Vec<String> = self.s.library.games.iter().filter(|g| !g.is_system() && !g.repo.is_empty()).map(|g| g.id.clone()).collect();
                 let mods: Vec<(String, String)> = self.s.library.mods.iter().filter(|m| !matches!(m.source, mods::Source::Url(_))).map(|m| (m.game.clone(), m.key.clone())).collect();
@@ -578,6 +621,95 @@ impl Driver {
             }
         }
         false
+    }
+
+    fn save_cloud(&mut self, p: &mut dyn Platform) {
+        let text = self.s.cloud.to_text();
+        if let Err(e) = disk::write_all(p.disk(), cloud::SETTINGS, text.as_bytes()) { p.log(&alloc::format!("[sexport.cloud.save.failed] {e}")); }
+    }
+
+    /// Moves the cloud operation along: a few exchange steps at most per turn.
+    fn cloud_pump(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
+        let budget = p.ticks_ms() + 8;
+        loop {
+            match core::mem::replace(&mut self.net, Net::Idle) {
+                Net::Idle => {
+                    if self.cloud.as_ref().is_some_and(|t| t.is_finished()) { self.cloud_done(ui, p); continue; }
+                    if self.cloud.is_none() { if self.cloud_begin(ui, p) { continue; } break; }
+                    let Some(r) = self.cloud.as_ref().and_then(|t| t.request()) else { break };
+                    match p.net_start(&r) {
+                        Ok(()) => self.net = Net::Cloud { status: 0, body: Vec::new(), max: r.max },
+                        Err(e) => if let Some(t) = self.cloud.as_mut() { t.step = cloud::Step::Failed(e); },
+                    }
+                }
+                Net::Cloud { mut status, mut body, max } => {
+                    let fail = |dr: &mut Driver, why: String| if let Some(t) = dr.cloud.as_mut() { t.step = cloud::Step::Failed(why); };
+                    match p.net_poll() {
+                        NetEvent::Pending => { self.net = Net::Cloud { status, body, max }; if p.net_quiet() { break; } }
+                        NetEvent::Head { location: Some(l), .. } => { p.net_cancel(); fail(self, alloc::format!("The cloud sent Sexport to {l}: give that address instead")); }
+                        NetEvent::Head { status: s, .. } => { status = s; self.net = Net::Cloud { status, body, max }; }
+                        NetEvent::Bytes(b) => {
+                            if body.len() + b.len() > max { p.net_cancel(); fail(self, "The cloud's reply was larger than expected".into()); }
+                            else { body.extend_from_slice(&b); self.net = Net::Cloud { status, body, max }; }
+                        }
+                        NetEvent::End => if let Some(t) = self.cloud.as_mut() { t.reply(status, &body); },
+                        NetEvent::Failed(e) => fail(self, e),
+                    }
+                }
+                other => { self.net = other; break; }
+            }
+            if p.ticks_ms() >= budget { break; }
+        }
+    }
+
+    /// Starts the next cloud operation; false when none waits.
+    fn cloud_begin(&mut self, ui: &mut Ui, p: &mut dyn Platform) -> bool {
+        let Some(want) = self.cloud_next.pop_front() else { return false };
+        let Some(store) = self.s.cloud.store.clone() else { self.cloud_next.clear(); self.s.say(ui, "Set up cloud saves first (Storage → Cloud Saves)"); return true };
+        let task = match want {
+            CloudWant::Refresh => cloud::Task::refresh(store),
+            CloudWant::Download { game, name } => cloud::Task::download(store, &game, &name),
+            CloudWant::Upload { game, name } => {
+                let Some(g) = self.s.library.get(&game).cloned() else { return true };
+                let zip = disk::join(&g.backups_folder(), &name);
+                let sealed = disk::join(&disk::join(cloud::SEALED, &game), &alloc::format!("{name}.sealed"));
+                let made = disk::mkdirs(p.disk(), disk::parent(&sealed)).and_then(|_| p.seal(&zip, &sealed)).and_then(|_| disk::read_all(p.disk(), &sealed, cloud::FILE_MAX as u64 + 1));
+                let _ = p.disk().remove(&sealed);
+                match made {
+                    Ok(bytes) => cloud::Task::upload(store, &game, &name, bytes),
+                    Err(e) => { p.log(&alloc::format!("[sexport.cloud] op=upload ok=0 sealed=0 id={game}")); self.s.set_cloud(ui, None, &alloc::format!("Not uploaded: the save couldn't be sealed ({e})")); return true; }
+                }
+            }
+        };
+        self.s.set_cloud(ui, None, &task.words());
+        self.cloud = Some(task);
+        true
+    }
+
+    fn cloud_done(&mut self, ui: &mut Ui, p: &mut dyn Platform) {
+        let Some(mut t) = self.cloud.take() else { return };
+        let ok = t.step == cloud::Step::Done;
+        let mut words = t.words();
+        if let (true, Some(data)) = (ok, t.got.take()) {
+            // A download: open the sealed copy into the game's backups, beside the rest.
+            let opened = self.s.library.get(&t.game).cloned().ok_or_else(|| "That game isn't in the library".to_string()).and_then(|g| {
+                let to = disk::join(&g.backups_folder(), &t.name);
+                if p.disk().size(&to).is_some() { return Ok(()); }
+                let sealed = disk::join(&disk::join(cloud::SEALED, &t.game), &alloc::format!("{}.sealed", t.name));
+                let r = disk::mkdirs(p.disk(), disk::parent(&sealed)).and_then(|_| disk::write_all(p.disk(), &sealed, &data))
+                    .and_then(|_| disk::mkdirs(p.disk(), &g.backups_folder())).and_then(|_| p.open(&sealed, &to));
+                let _ = p.disk().remove(&sealed);
+                if r.is_err() { let _ = p.disk().remove(&to); }
+                r
+            });
+            words = match opened { Ok(()) => "Downloaded from the cloud: it's among the backups, ready to restore".into(), Err(e) => alloc::format!("Downloaded, but it couldn't be opened ({e})") };
+            let g = t.game.clone();
+            self.list_backups(ui, p, &g);
+        }
+        let op = match t.op { cloud::Op::Refresh => "refresh", cloud::Op::Upload => "upload", cloud::Op::Download => "download" };
+        p.log(&alloc::format!("[sexport.cloud] op={op} ok={} id={} words={words}", ok as u8, t.game));
+        self.s.set_cloud(ui, t.index.take(), &words);
+        if t.op != cloud::Op::Refresh || !ok { self.s.say(ui, &words); }
     }
 
     fn queue_mod(&mut self, ui: &mut Ui, j: Job) {

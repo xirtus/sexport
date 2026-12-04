@@ -11,12 +11,14 @@
 extern crate alloc;
 
 pub mod catalog;
+pub mod cloud;
 pub mod disk;
 pub mod files;
 pub mod job;
 pub mod json;
 pub mod library;
 pub mod mods;
+pub mod net;
 pub mod release;
 pub mod saves;
 pub mod unpack;

@@ -159,7 +159,7 @@ impl Job {
         }
     }
     /// The secret a request to `url` needs (Nexus Mods' API wants the person's key).
-    pub fn secret(&self) -> Option<mods::Secret> { self.url.starts_with("https://api.nexusmods.com/").then_some(mods::NEXUS_KEY) }
+    pub fn secret(&self) -> Option<mods::Secret> { self.url.starts_with("https://api.nexusmods.com/").then(mods::nexus_key) }
     /// The file name the download's address ends with (`mod.zip` from `…/mod.zip?x=1`).
     pub fn url_name(&self) -> String {
         let u = if self.start.is_empty() { self.url.as_str() } else { self.start.as_str() };
