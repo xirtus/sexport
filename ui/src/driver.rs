@@ -365,7 +365,9 @@ impl Driver {
                 _ => j.url_name(),
             },
         };
-        let old = self.s.library.mods_of(game).find(|m| m.key == key).cloned();
+        // Another mod with the same name from elsewhere keeps its own key and files.
+        let key = &mods::free_key(&self.s.library.mods, game, key, source);
+        let old = self.s.library.mods_of(game).find(|m| &m.key == key).cloned();
         let others = mods::owned(&self.s.library.mods, game, key);
         let res = mods::install(p.disk(), &part, &name, &g, &home, key, &others, old.as_ref());
         let _ = p.disk().remove(&part);
@@ -384,6 +386,11 @@ impl Driver {
                     game: game.into(), key: key.into(), title, version: j.version().into(), source: source.clone(), files: got.files, enabled: true,
                     sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: got.bytes, added_ms: p.civil_ms(), needs,
                 };
+                let mut m = m;
+                // An update of a switched-off mod stays off.
+                if old.as_ref().is_some_and(|o| !o.enabled) {
+                    if let Err(e) = mods::set_enabled(p.disk(), &mut m, &home, &g, false) { p.log(&alloc::format!("[sexport.mod.off.failed] key={key} {e}")); }
+                }
                 p.log(&alloc::format!("[sexport.mod] game={game} key={key} files={}", m.files.len()));
                 self.s.library.put_mod(m);
                 self.save_library(p);
