@@ -616,11 +616,21 @@ pub fn prune(d: &mut dyn Disk, m: &Mod, home: &Home, game: &Game) {
 
 /// `key` if no other mod of `game` from another source has it, else `key-2`, `key-3`…
 /// (two address mods both named `mod.zip`, or `a-b/c` and `a/b-c` on GitHub).
-pub fn free_key(mods: &[Mod], game: &str, key: &str, source: &Source) -> String {
+pub fn free_key(mods: &[Mod], game: &str, key: &str, source: &Source) -> String { free_key_with(mods, game, key, source, &|_| false) }
+
+/// [`free_key`], also skipping keys `taken` says are spoken for (a download still running
+/// for another source). Numbered keys stay within [`is_key`]'s 64 characters.
+pub fn free_key_with(mods: &[Mod], game: &str, key: &str, source: &Source, taken: &dyn Fn(&str) -> bool) -> String {
     // A source grafted before keeps its key, numbered or not.
     if let Some(m) = mods.iter().find(|m| m.game == game && &m.source == source) { return m.key.clone(); }
-    if !mods.iter().any(|m| m.game == game && m.key == key) { return key.into(); }
-    (2..).map(|n| alloc::format!("{key}-{n}")).find(|k| !mods.iter().any(|m| m.game == game && &m.key == k)).unwrap_or_default()
+    let free = |k: &str| !taken(k) && !mods.iter().any(|m| m.game == game && m.key == k);
+    if free(key) { return key.into(); }
+    (2u32..).map(|n| {
+        let tail = alloc::format!("-{n}");
+        let mut base: String = key.chars().take(64 - tail.len()).collect();
+        base.push_str(&tail);
+        base
+    }).find(|k| free(k)).unwrap_or_default()
 }
 
 /// Files the other mods of `game` own (all but `except`).
@@ -678,6 +688,32 @@ mod tests {
         more.push(a_mod("mod-2", b.clone(), &["y.nrm"], true));
         assert_eq!(free_key(&more, "zelda64recomp", "mod", &b), "mod-2");
         assert_eq!(free_key(&more, "otherGame", "mod", &b), "mod");
+    }
+
+    #[test]
+    fn numbered_keys_stay_valid_and_running_downloads_count_as_taken() {
+        let long: String = core::iter::repeat('k').take(64).collect();
+        let a = Source::GitHub(alloc::format!("o/{long}"));
+        let b = Source::Url(alloc::format!("https://b.example/{long}.zip"));
+        let mods = alloc::vec![a_mod(&long, a, &["x.nrm"], true)];
+        let k = free_key(&mods, "zelda64recomp", &long, &b);
+        assert!(is_key(&k) && k.ends_with("-2") && k.len() == 64, "{k}");
+        let c = Source::Url("https://c.example/mod.zip".into());
+        assert_eq!(free_key_with(&[], "zelda64recomp", "mod", &c, &|k| k == "mod"), "mod-2");
+    }
+
+    #[test]
+    fn mod_jobs_for_same_named_sources_get_their_own_ids() {
+        let a = Source::GitHub("a-b/c".into());
+        let b = Source::GitHub("a/b-c".into());
+        let mods = alloc::vec![a_mod("a-b-c", a.clone(), &["x.nrm"], true), a_mod("a-b-c-2", b.clone(), &["y.nrm"], true)];
+        let mut ja = crate::job::Job::mod_source("zelda64recomp", &a, 0);
+        let mut jb = crate::job::Job::mod_source("zelda64recomp", &b, 0);
+        assert_eq!(ja.id, jb.id, "before rekey both derive the same id");
+        ja.rekey(&mods, &|_| false);
+        jb.rekey(&mods, &|_| false);
+        assert_eq!(ja.id, crate::job::mod_job_id("zelda64recomp", "a-b-c"));
+        assert_eq!(jb.id, crate::job::mod_job_id("zelda64recomp", "a-b-c-2"));
     }
 
     #[test]
