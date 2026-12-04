@@ -31,8 +31,8 @@ impl Platform for Fake {
     fn ticks_ms(&self) -> u64 { let t = self.ticks.get() + 1; self.ticks.set(t); t }
     fn civil_ms(&self) -> u64 { 1_764_844_903_000 }
     fn log(&mut self, line: &str) { self.log.push(line.into()); }
-    fn net_start(&mut self, url: &str, _api: bool, max: usize) -> Result<(), String> {
-        self.asked.push(url.into());
+    fn net_start(&mut self, url: &str, _api: bool, max: usize, secret: Option<sexport_ui::mods::Secret>) -> Result<(), String> {
+        self.asked.push(match secret { Some(s) => format!("{url} [{}]", s.header), None => url.into() });
         let Some((status, location, body)) = self.replies.get(url).cloned() else { return Err(format!("no reply for {url}")) };
         if body.len() > max { return Err("too large".into()); }
         self.events = VecDeque::from([NetEvent::Pending, NetEvent::Head { status, location, length: Some(body.len() as u64) }]);
@@ -125,7 +125,7 @@ fn a_thunderstore_mod_grafts_with_what_it_needs_then_switches_and_prunes() {
     assert_eq!(out, vec![Do::LoadMods("zelda64recomp".into())]);
     for d in out { dr.act(&mut ui, &mut p, d); }
     run(&mut dr, &mut ui, &mut p);
-    assert_eq!(dr.s.mod_lists["zelda64recomp"].len(), 2);
+    assert_eq!(dr.s.mod_lists["zelda64recomp~list-thunderstore"].len(), 2);
     assert!(dr.s.queue.jobs.is_empty(), "the list's job leaves the queue");
     assert!(dr.s.buttons(&ui).iter().any(|(_, l)| l == "Graft"));
     // Graft the mod: the one it needs comes first.
@@ -171,7 +171,7 @@ fn a_mod_from_github_and_one_from_an_address() {
         {{"name":"Source code.zip","size":1,"browser_download_url":"https://github.com/m/cool/archive/v2.zip"}},
         {{"name":"cool.nrm","size":{},"browser_download_url":"https://github.com/m/cool/releases/download/v2/cool.nrm","digest":"sha256:{hash}"}}]}}"#, nrm.len()).as_bytes());
     p.reply("https://github.com/m/cool/releases/download/v2/cool.nrm", nrm);
-    dr.act(&mut ui, &mut p, Do::ModFromGitHub { game: "zelda64recomp".into(), repo: "m/cool".into() });
+    dr.act(&mut ui, &mut p, Do::AddMod { game: "zelda64recomp".into(), link: "https://github.com/m/cool".into() });
     run(&mut dr, &mut ui, &mut p);
     let m = dr.s.library.mods[0].clone();
     assert_eq!((m.key.as_str(), m.version.as_str(), m.checked, m.files.clone()), ("m-cool", "v2", library::Checked::GitHub, vec!["cool.nrm".to_string()]));
@@ -181,9 +181,64 @@ fn a_mod_from_github_and_one_from_an_address() {
     assert!(dr.s.queue.jobs[0].up_to_date);
     // An address whose file isn't a kind the game loads is refused, and nothing stays.
     p.reply("https://example.org/files/thing.txt", b"text");
-    dr.act(&mut ui, &mut p, Do::ModFromUrl { game: "zelda64recomp".into(), url: "https://example.org/files/thing.txt".into() });
+    dr.act(&mut ui, &mut p, Do::AddMod { game: "zelda64recomp".into(), link: "https://example.org/files/thing.txt".into() });
     run(&mut dr, &mut ui, &mut p);
     assert!(dr.s.queue.jobs[0].words().contains("isn't a kind of file"), "{}", dr.s.queue.jobs[0].words());
     assert_eq!(dr.s.library.mods.len(), 1);
     assert!(disk::walk(&mut p.disk, library::DOWNLOADS).is_empty());
+}
+
+fn ship_library(p: &mut Fake) {
+    let mut g = Game::system(sexport_ui::catalog::find("driftspark").unwrap());
+    g.id = "shipwright".into(); g.title = "Ship of Harkinian".into(); g.repo = "HarbourMasters/Shipwright".into();
+    g.checked = library::Checked::GitHub; g.runs = Runs::Crossdress; g.program = "soh.elf".into(); g.version = "9.0".into();
+    disk::mkdirs(&mut p.disk, library::ROOT).unwrap();
+    disk::write_all(&mut p.disk, library::LIBRARY, Library { games: vec![g], mods: Vec::new() }.to_text().as_bytes()).unwrap();
+}
+
+#[test]
+fn gamebanana_lists_and_grafts_and_nexus_asks_with_the_keychain() {
+    let mut ui = Ui::new(1280, 2400, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    ship_library(&mut p);
+    let mut dr = Driver::start(&mut ui, &mut p);
+    p.reply("https://gamebanana.com/apiv11/Mod/Index?_nPage=1&_nPerpage=50&_aFilters%5BGeneric_Game%5D=16121",
+        br#"{"_aRecords":[{"_idRow":4242,"_sName":"Classic Link","_aSubmitter":{"_sName":"Zora"},"_nViewCount":10,"_nLikeCount":2,"_tsDateModified":1764844903}]}"#);
+    p.reply("https://gamebanana.com/apiv11/Mod/4242?_csvProperties=_idRow,_sName,_sVersion,_aFiles,_aSubmitter,_tsDateModified",
+        br#"{"_idRow":4242,"_sName":"Classic Link","_sVersion":"2.0","_aFiles":[{"_idRow":9,"_sFile":"classic.zip","_nFilesize":100,"_sDownloadUrl":"https://gamebanana.com/dl/9","_tsDateAdded":5}]}"#);
+    p.reply("https://gamebanana.com/dl/9", &zip(&[("Classic/link.o2r", b"O2R")]));
+    let out = dr.s.open(&mut ui, Page::Mods("shipwright".into()));
+    for d in out { dr.act(&mut ui, &mut p, d); }
+    run(&mut dr, &mut ui, &mut p);
+    assert_eq!(dr.s.mod_lists["shipwright~list-gamebanana"].len(), 1);
+    // The list's Graft button grafts it.
+    let graft = dr.s.buttons(&ui).into_iter().find(|(_, l)| l == "Graft").expect("a Graft button").0;
+    ui.layout();
+    let c = ui.rect(graft).center();
+    let mut rs = Vec::new();
+    for kind in [weft::input::PointerKind::Move, weft::input::PointerKind::Down(weft::input::Button::Left), weft::input::PointerKind::Up(weft::input::Button::Left)] {
+        rs.extend(ui.handle(weft::input::Event::Pointer(weft::input::Pointer { x: c.x, y: c.y, kind })));
+    }
+    for r in rs { dr.on(&mut ui, &mut p, &r); }
+    run(&mut dr, &mut ui, &mut p);
+    let m = dr.s.library.mods[0].clone();
+    assert_eq!((m.key.as_str(), m.title.as_str(), m.version.as_str(), m.files.clone()), ("gamebanana-4242", "Classic Link", "2.0", vec!["link.o2r".to_string()]));
+    assert!(p.disk.size("/data/sexport/games/shipwright/mods/link.o2r").is_some());
+    // Nexus Mods: every API request goes out asking the platform for the key.
+    p.reply("https://api.nexusmods.com/v1/games/shipofharkinian/mods/12/files.json",
+        br#"{"files":[{"file_id":77,"file_name":"pack-1.zip","category_name":"MAIN","size_in_bytes":3,"uploaded_timestamp":4,"version":"1.1"}]}"#);
+    p.reply("https://api.nexusmods.com/v1/games/shipofharkinian/mods/12/files/77/download_link.json", br#"[{"URI":"https://cf-files.nexusmods.com/pack-1.zip?md5=x"}]"#);
+    p.reply("https://cf-files.nexusmods.com/pack-1.zip?md5=x", &zip(&[("pack.otr", b"OTR")]));
+    dr.act(&mut ui, &mut p, Do::AddMod { game: "shipwright".into(), link: "https://www.nexusmods.com/shipofharkinian/mods/12".into() });
+    run(&mut dr, &mut ui, &mut p);
+    assert!(p.asked.iter().any(|a| a == "https://api.nexusmods.com/v1/games/shipofharkinian/mods/12/files.json [apikey]"));
+    assert!(p.asked.iter().any(|a| a == "https://cf-files.nexusmods.com/pack-1.zip?md5=x"), "the file itself goes without the key");
+    let n = dr.s.library.mods.iter().find(|m| m.key == "nexus-shipofharkinian-12").expect("grafted").clone();
+    assert_eq!((n.version.as_str(), n.files.clone()), ("1.1", vec!["pack.otr".to_string()]));
+    // A free account's nxm:// link goes straight to the download address, key and expiry along.
+    p.reply("https://api.nexusmods.com/v1/games/shipofharkinian/mods/13/files/5/download_link.json?key=k1&expires=99", br#"[{"URI":"https://cf-files.nexusmods.com/b.otr"}]"#);
+    p.reply("https://cf-files.nexusmods.com/b.otr", b"OTR2");
+    dr.act(&mut ui, &mut p, Do::AddMod { game: "shipwright".into(), link: "nxm://shipofharkinian/mods/13/files/5?key=k1&expires=99&user_id=1".into() });
+    run(&mut dr, &mut ui, &mut p);
+    assert!(p.disk.size("/data/sexport/games/shipwright/mods/b.otr").is_some());
 }

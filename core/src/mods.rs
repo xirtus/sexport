@@ -2,10 +2,15 @@
 //! Mods: extra files a port loads from its mods folder (Zelda 64: Recompiled's
 //! `.nrm` packs, Ship of Harkinian's `.otr`/`.o2r` archives, texture packs, ...).
 //!
-//! A mod comes from one of three places:
+//! A mod comes from:
 //! - **Thunderstore**, the community mod site with an open API (Zelda 64:
 //!   Recompiled has its own community there). Its packages name their
 //!   dependencies, which are grafted first.
+//! - **GameBanana**, where the HarbourMasters ports' mods live (open API, no key).
+//! - **Nexus Mods**, with the person's API key, which stays in Leeloo Multipass's
+//!   keychain: Sexport asks the platform to send the request with the key filled
+//!   in and never holds it. Free accounts paste the site's "Mod Manager Download"
+//!   (`nxm://`) link, which carries a one-time key of its own.
 //! - **GitHub**: any `owner/name`, from its newest release, checked by SHA-256 like
 //!   a game when the release lists one.
 //! - **An address**: any https link to a file, for everything else.
@@ -34,6 +39,8 @@ pub struct Home {
     /// File endings the port loads as mods (lowercase, with the dot). Empty: every
     /// file of the mod, keeping its folders.
     pub kinds: &'static [&'static str],
+    /// The port's game id on GameBanana, if it has a section there.
+    pub gamebanana: Option<u64>,
 }
 
 /// Files a Thunderstore package carries for the site, never for the game.
@@ -48,10 +55,13 @@ pub fn home(game: &str) -> Home {
     const N64RECOMP: &[&str] = &[".nrm", ".rtz"];
     const SHIP: &[&str] = &[".otr", ".o2r"];
     match game {
-        "zelda64recomp" => Home { community: Some("zelda-64-recompiled"), folder: "mods", kinds: N64RECOMP },
-        "cvlodrecomp" => Home { community: None, folder: "mods", kinds: N64RECOMP },
-        "shipwright" | "2ship2harkinian" | "spaghettikart" | "starship" => Home { community: None, folder: "mods", kinds: SHIP },
-        _ => Home { community: None, folder: "mods", kinds: &[] },
+        "zelda64recomp" => Home { community: Some("zelda-64-recompiled"), folder: "mods", kinds: N64RECOMP, gamebanana: None },
+        "cvlodrecomp" => Home { community: None, folder: "mods", kinds: N64RECOMP, gamebanana: None },
+        // GameBanana's "Ship of Harkinian" section (game 16121): a guess from its
+        // public pages, not checked against the API from here.
+        "shipwright" => Home { community: None, folder: "mods", kinds: SHIP, gamebanana: Some(16121) },
+        "2ship2harkinian" | "spaghettikart" | "starship" => Home { community: None, folder: "mods", kinds: SHIP, gamebanana: None },
+        _ => Home { community: None, folder: "mods", kinds: &[], gamebanana: None },
     }
 }
 
@@ -62,6 +72,10 @@ pub enum Source {
     Thunderstore { community: String, package: String },
     /// GitHub `owner/name`, newest release.
     GitHub(String),
+    /// A GameBanana mod, by number.
+    GameBanana(u64),
+    /// A Nexus Mods mod: the game's site name (`skyrimspecialedition`) and number.
+    Nexus { domain: String, id: u64 },
     /// A plain https address of the file.
     Url(String),
 }
@@ -72,6 +86,8 @@ impl Source {
         match self {
             Source::Thunderstore { community, package } => alloc::format!("thunderstore:{community}/{package}"),
             Source::GitHub(repo) => alloc::format!("github:{repo}"),
+            Source::GameBanana(id) => alloc::format!("gamebanana:{id}"),
+            Source::Nexus { domain, id } => alloc::format!("nexus:{domain}/{id}"),
             Source::Url(u) => alloc::format!("url:{u}"),
         }
     }
@@ -80,6 +96,8 @@ impl Source {
         match kind {
             "thunderstore" => { let (c, p) = rest.split_once('/')?; (!c.is_empty() && !p.is_empty()).then(|| Source::Thunderstore { community: c.into(), package: p.into() }) }
             "github" => crate::release::repo_of(rest).map(Source::GitHub),
+            "gamebanana" => rest.parse().ok().filter(|n| *n > 0).map(Source::GameBanana),
+            "nexus" => { let (d, n) = rest.split_once('/')?; is_domain(d).then_some(())?; Some(Source::Nexus { domain: d.into(), id: n.parse().ok().filter(|n| *n > 0)? }) }
             "url" if rest.starts_with("https://") => Some(Source::Url(rest.into())),
             _ => None,
         }
@@ -92,10 +110,24 @@ impl Source {
                 None => alloc::format!("https://thunderstore.io/c/{community}/"),
             },
             Source::GitHub(repo) => alloc::format!("https://github.com/{repo}"),
+            Source::GameBanana(id) => alloc::format!("https://gamebanana.com/mods/{id}"),
+            Source::Nexus { domain, id } => alloc::format!("https://www.nexusmods.com/{domain}/mods/{id}"),
             Source::Url(u) => u.clone(),
         }
     }
-    pub fn site(&self) -> &'static str { match self { Source::Thunderstore { .. } => "Thunderstore", Source::GitHub(_) => "GitHub", Source::Url(_) => "Web address" } }
+    /// The first address a job for it fetches (GitHub, GameBanana and Nexus Mods
+    /// ask about the mod first; a package or an address downloads straight away).
+    pub fn first_url(&self) -> Option<String> {
+        match self {
+            Source::GitHub(repo) => Some(crate::release::latest_url(repo)),
+            Source::GameBanana(id) => Some(gamebanana_mod_url(*id)),
+            Source::Nexus { domain, id } => Some(nexus_files_url(domain, *id)),
+            Source::Thunderstore { .. } | Source::Url(_) => None,
+        }
+    }
+    pub fn site(&self) -> &'static str {
+        match self { Source::Thunderstore { .. } => "Thunderstore", Source::GitHub(_) => "GitHub", Source::GameBanana(_) => "GameBanana", Source::Nexus { .. } => "Nexus Mods", Source::Url(_) => "Web address" }
+    }
 }
 
 /// A mod grafted into a game.
@@ -134,6 +166,8 @@ pub fn key_for(source: &Source) -> String {
     let raw: String = match source {
         Source::Thunderstore { package, .. } => package.clone(),
         Source::GitHub(repo) => repo.replace('/', "-"),
+        Source::GameBanana(id) => alloc::format!("gamebanana-{id}"),
+        Source::Nexus { domain, id } => alloc::format!("nexus-{domain}-{id}"),
         Source::Url(u) => {
             let last = u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("");
             last.split('.').next().unwrap_or("").into()
@@ -196,6 +230,174 @@ pub fn parse(text: &str) -> Vec<Mod> {
     kept
 }
 
+/// A Nexus Mods game name: lowercase letters and digits.
+fn is_domain(d: &str) -> bool { !d.is_empty() && d.len() <= 64 && d.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) }
+
+// ---- Links ------------------------------------------------------------------
+
+/// What a pasted link names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Source(Source),
+    /// Nexus Mods' "Mod Manager Download": one file, with a key good for a while.
+    Nxm { domain: String, id: u64, file: u64, key: String, expires: u64 },
+}
+
+/// Reads whatever the person pasted: a Thunderstore, GameBanana, Nexus Mods or
+/// GitHub page, an `nxm://` link, `owner/name`, or any https address of a file.
+pub fn parse_link(text: &str) -> Option<Link> {
+    let t = text.trim();
+    if t.contains(char::is_whitespace) || t.is_empty() { return None; }
+    if let Some(rest) = t.strip_prefix("nxm://") {
+        let (path, query) = rest.split_once('?')?;
+        let p: Vec<&str> = path.split('/').collect();
+        let [domain, "mods", id, "files", file] = p.as_slice() else { return None };
+        let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
+        let key = q("key")?;
+        if !is_domain(domain) || key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return None; }
+        return Some(Link::Nxm { domain: (*domain).into(), id: id.parse().ok()?, file: file.parse().ok()?, key: key.into(), expires: q("expires")?.parse().ok()? });
+    }
+    let bare = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
+    let bare = bare.strip_prefix("www.").unwrap_or(bare);
+    let num = |s: &str| s.split(['/', '?', '#']).next().and_then(|n| n.parse::<u64>().ok()).filter(|n| *n > 0);
+    if let Some(rest) = bare.strip_prefix("gamebanana.com/mods/") { return num(rest).map(|n| Link::Source(Source::GameBanana(n))); }
+    if let Some(rest) = bare.strip_prefix("nexusmods.com/") {
+        let mut p = rest.split('/');
+        let (domain, mods, id) = (p.next()?, p.next()?, p.next()?);
+        return (mods == "mods" && is_domain(domain)).then(|| num(id)).flatten().map(|id| Link::Source(Source::Nexus { domain: domain.into(), id }));
+    }
+    if let Some(rest) = bare.strip_prefix("thunderstore.io/c/") {
+        let p: Vec<&str> = rest.split(['?', '#']).next()?.trim_end_matches('/').split('/').collect();
+        let [community, "p", owner, name, ..] = p.as_slice() else { return None };
+        let package = alloc::format!("{owner}-{name}");
+        return is_key(&package).then(|| Link::Source(Source::Thunderstore { community: (*community).into(), package }));
+    }
+    if bare.starts_with("github.com/") || !t.contains("://") {
+        // A release file's own address downloads that file; a project page means its newest release.
+        if bare.contains("/releases/download/") { return t.starts_with("https://").then(|| Link::Source(Source::Url(t.into()))); }
+        return crate::release::repo_of(bare).map(|r| Link::Source(Source::GitHub(r)));
+    }
+    t.starts_with("https://").then(|| Link::Source(Source::Url(t.into())))
+}
+
+/// A secret a request needs, which the platform fills in from the keychain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Secret {
+    /// The keychain item, by the site it is for.
+    pub item: &'static str,
+    /// The request header it goes in.
+    pub header: &'static str,
+}
+
+/// The person's Nexus Mods API key.
+pub const NEXUS_KEY: Secret = Secret { item: "nexusmods.com", header: "apikey" };
+
+// ---- GameBanana -------------------------------------------------------------
+
+/// A game's newest mods on GameBanana (50).
+pub fn gamebanana_list_url(game: u64) -> String { alloc::format!("https://gamebanana.com/apiv11/Mod/Index?_nPage=1&_nPerpage=50&_aFilters%5BGeneric_Game%5D={game}") }
+/// One mod with its files.
+pub fn gamebanana_mod_url(id: u64) -> String { alloc::format!("https://gamebanana.com/apiv11/Mod/{id}?_csvProperties=_idRow,_sName,_sVersion,_aFiles,_aSubmitter,_tsDateModified") }
+
+/// A file of a GameBanana or Nexus Mods mod.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File { pub id: u64, pub name: String, pub size: u64, pub url: String, pub added: u64, pub version: String, pub main: bool }
+
+fn civil_date(ts: u64) -> String {
+    let (y, m, d) = library::civil((ts / 86_400) as i64);
+    alloc::format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A game's mods from GameBanana's index, as packages.
+pub fn parse_gamebanana_list(text: &str) -> Result<Vec<Package>, &'static str> {
+    let v = json::parse(text).map_err(|_| "GameBanana's reply isn't a mod list")?;
+    let recs = v.get("_aRecords").map(Value::arr).ok_or("GameBanana's reply isn't a mod list")?;
+    Ok(recs.iter().filter_map(|r| {
+        let id = r.get("_idRow").and_then(Value::u64)?;
+        if r.get("_bIsObsolete").and_then(Value::bool) == Some(true) || r.get("_bHasContentRatings").and_then(Value::bool) == Some(true) { return None; }
+        let name = r.text("_sName");
+        if name.is_empty() { return None; }
+        Some(Package {
+            full_name: alloc::format!("gamebanana-{id}"), owner: r.get("_aSubmitter").map_or("", |s| s.text("_sName")).into(), name: name.into(),
+            version: r.text("_sVersion").into(), description: String::new(), download_url: String::new(), size: 0, deps: Vec::new(),
+            downloads: r.get("_nViewCount").and_then(Value::u64).unwrap_or(0), rating: r.get("_nLikeCount").and_then(Value::u64).unwrap_or(0),
+            categories: Vec::new(), updated: r.get("_tsDateModified").and_then(Value::u64).map(civil_date).unwrap_or_default(), icon: String::new(), pinned: false,
+            source: Source::GameBanana(id),
+        })
+    }).collect())
+}
+
+/// A GameBanana mod's name, version and files (files with programs in them are left out).
+pub fn parse_gamebanana_mod(text: &str) -> Result<(String, String, Vec<File>), &'static str> {
+    let v = json::parse(text).map_err(|_| "GameBanana's reply isn't a mod")?;
+    if !v.text("_sErrorCode").is_empty() { return Err("GameBanana has no such mod"); }
+    let files = v.get("_aFiles").map(Value::arr).unwrap_or(&[]).iter().filter_map(|f| {
+        let url = f.text("_sDownloadUrl");
+        if !url.starts_with("https://") || f.get("_bContainsExe").and_then(Value::bool) == Some(true) { return None; }
+        Some(File { id: f.get("_idRow").and_then(Value::u64).unwrap_or(0), name: f.text("_sFile").into(), size: f.get("_nFilesize").and_then(Value::u64).unwrap_or(0),
+            url: url.into(), added: f.get("_tsDateAdded").and_then(Value::u64).unwrap_or(0), version: f.text("_sVersion").into(), main: false })
+    }).collect();
+    Ok((v.text("_sName").into(), v.text("_sVersion").into(), files))
+}
+
+// ---- Nexus Mods -------------------------------------------------------------
+
+pub fn nexus_files_url(domain: &str, id: u64) -> String { alloc::format!("https://api.nexusmods.com/v1/games/{domain}/mods/{id}/files.json") }
+/// The download address of a file; an `nxm://` link's key and expiry go along.
+pub fn nexus_link_url(domain: &str, id: u64, file: u64, nxm: Option<(&str, u64)>) -> String {
+    let base = alloc::format!("https://api.nexusmods.com/v1/games/{domain}/mods/{id}/files/{file}/download_link.json");
+    match nxm { Some((key, expires)) => alloc::format!("{base}?key={key}&expires={expires}"), None => base }
+}
+
+/// A Nexus Mods mod's files; old and removed versions are left out.
+pub fn parse_nexus_files(text: &str) -> Result<Vec<File>, &'static str> {
+    let v = json::parse(text).map_err(|_| "Nexus Mods' reply isn't a file list")?;
+    let list = v.get("files").map(Value::arr).ok_or("Nexus Mods' reply isn't a file list")?;
+    Ok(list.iter().filter_map(|f| {
+        let cat = f.text("category_name");
+        if matches!(cat, "OLD_VERSION" | "ARCHIVED" | "DELETED") { return None; }
+        let size = f.get("size_in_bytes").and_then(Value::u64).or_else(|| f.get("size_kb").and_then(Value::u64).map(|k| k * 1024)).unwrap_or(0);
+        Some(File { id: f.get("file_id").and_then(Value::u64)?, name: f.text("file_name").into(), size, url: String::new(),
+            added: f.get("uploaded_timestamp").and_then(Value::u64).unwrap_or(0), version: f.text("version").into(),
+            main: f.get("is_primary").and_then(Value::bool) == Some(true) || cat == "MAIN" })
+    }).collect())
+}
+
+/// The first download address of Nexus Mods' answer.
+pub fn parse_nexus_link(text: &str) -> Option<String> {
+    let v = json::parse(text).ok()?;
+    v.arr().iter().map(|l| l.text("URI")).find(|u| u.starts_with("https://")).map(String::from)
+}
+
+/// The file to graft: main files first, newest first, among those this game can use.
+pub fn pick_file<'a>(files: &'a [File], home: &Home) -> Option<&'a File> {
+    let usable = |f: &&File| { let n = f.name.to_ascii_lowercase(); home.kinds.is_empty() || is_archive_name(&n) || home.kinds.iter().any(|k| n.ends_with(k)) };
+    let mut v: Vec<&File> = files.iter().filter(usable).collect();
+    v.sort_by(|a, b| b.main.cmp(&a.main).then(b.added.cmp(&a.added)));
+    v.into_iter().next()
+}
+
+/// A site that lists a game's mods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Site { Thunderstore(String), GameBanana(u64) }
+
+impl Site {
+    pub fn word(&self) -> &'static str { match self { Site::Thunderstore(_) => "thunderstore", Site::GameBanana(_) => "gamebanana" } }
+    pub fn name(&self) -> &'static str { match self { Site::Thunderstore(_) => "Thunderstore", Site::GameBanana(_) => "GameBanana" } }
+    pub fn list_url(&self) -> String { match self { Site::Thunderstore(c) => thunderstore_list_url(c), Site::GameBanana(g) => gamebanana_list_url(*g) } }
+    pub fn parse(&self, text: &str) -> Result<Vec<Package>, &'static str> {
+        match self { Site::Thunderstore(c) => parse_packages(c, text), Site::GameBanana(_) => parse_gamebanana_list(text) }
+    }
+    /// The page people browse.
+    pub fn page(&self) -> String { match self { Site::Thunderstore(c) => alloc::format!("thunderstore.io/c/{c}"), Site::GameBanana(g) => alloc::format!("gamebanana.com/games/{g}") } }
+}
+
+/// The sites that list `game`'s mods.
+pub fn sites(game: &str) -> Vec<Site> {
+    let h = home(game);
+    h.community.map(|c| Site::Thunderstore(c.into())).into_iter().chain(h.gamebanana.map(Site::GameBanana)).collect()
+}
+
 // ---- Thunderstore ----------------------------------------------------------
 
 /// The API address of every package in a community.
@@ -223,6 +425,8 @@ pub struct Package {
     pub updated: String,
     pub icon: String,
     pub pinned: bool,
+    /// Where it grafts from.
+    pub source: Source,
 }
 
 impl Package {
@@ -236,7 +440,7 @@ pub fn strip_version(dep: &str) -> &str {
 
 /// The packages of a community list, most downloaded first. Deprecated packages and
 /// ones marked as adult content are left out.
-pub fn parse_packages(text: &str) -> Result<Vec<Package>, &'static str> {
+pub fn parse_packages(community: &str, text: &str) -> Result<Vec<Package>, &'static str> {
     let v = json::parse(text).map_err(|_| "Thunderstore's reply isn't a package list")?;
     let Value::Arr(items) = v else { return Err("Thunderstore's reply isn't a package list") };
     let mut out: Vec<Package> = items.iter().filter_map(|p| {
@@ -255,6 +459,7 @@ pub fn parse_packages(text: &str) -> Result<Vec<Package>, &'static str> {
             categories: p.get("categories").map(Value::arr).unwrap_or(&[]).iter().filter_map(Value::str).map(String::from).collect(),
             updated: p.text("date_updated").chars().take(10).collect(), icon: newest.text("icon").into(),
             pinned: p.get("is_pinned").and_then(Value::bool) == Some(true),
+            source: Source::Thunderstore { community: community.into(), package: full_name.into() },
         })
     }).collect();
     out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.downloads.cmp(&a.downloads)));
@@ -434,7 +639,7 @@ mod tests {
 
     #[test]
     fn thunderstore_list_reads_and_orders_dependencies() {
-        let list = parse_packages(LIST).unwrap();
+        let list = parse_packages("zelda-64-recompiled", LIST).unwrap();
         assert_eq!(list.iter().map(|p| p.full_name.as_str()).collect::<Vec<_>>(), ["MAA-Audio_API", "Big-Jackie_Mod"]);
         assert_eq!(list[0].downloads, 800);
         assert_eq!(list[0].version, "1.2.0");
@@ -511,6 +716,47 @@ mod tests {
         disk::write_all(&mut d, "/m.zip", &zip(&[("manifest.json", b"{}"), ("pack/a.lua", b"a"), ("pack/sub/b.png", b"b")])).unwrap();
         let got = install(&mut d, "/m.zip", "m.zip", &g, &h, "k", &BTreeSet::new(), None).unwrap();
         assert_eq!(got.files, ["pack/a.lua", "pack/sub/b.png"]);
+    }
+
+    #[test]
+    fn links_of_every_kind() {
+        let src = |t: &str| match parse_link(t) { Some(Link::Source(s)) => Some(s), _ => None };
+        assert_eq!(src("https://gamebanana.com/mods/512345"), Some(Source::GameBanana(512345)));
+        assert_eq!(src("gamebanana.com/mods/7?x=1"), Some(Source::GameBanana(7)));
+        assert_eq!(src("https://www.nexusmods.com/skyrimspecialedition/mods/266?tab=files"), Some(Source::Nexus { domain: "skyrimspecialedition".into(), id: 266 }));
+        assert_eq!(src("https://thunderstore.io/c/zelda-64-recompiled/p/MAA/Audio_API/"), Some(Source::Thunderstore { community: "zelda-64-recompiled".into(), package: "MAA-Audio_API".into() }));
+        assert_eq!(src("https://github.com/a/b"), Some(Source::GitHub("a/b".into())));
+        assert_eq!(src("a/b"), Some(Source::GitHub("a/b".into())));
+        assert_eq!(src("https://github.com/a/b/releases/download/v1/x.nrm"), Some(Source::Url("https://github.com/a/b/releases/download/v1/x.nrm".into())));
+        assert_eq!(src("https://example.org/m.zip"), Some(Source::Url("https://example.org/m.zip".into())));
+        assert_eq!(parse_link("http://example.org/m.zip"), None);
+        assert_eq!(parse_link("nxm://cyberpunk2077/mods/107/files/999?key=AbC-1&expires=1764900000&user_id=5"),
+            Some(Link::Nxm { domain: "cyberpunk2077".into(), id: 107, file: 999, key: "AbC-1".into(), expires: 1764900000 }));
+        assert_eq!(parse_link("nxm://x/mods/1/files/2?key=a%20b&expires=1"), None);
+        for s in [Source::GameBanana(3), Source::Nexus { domain: "x1".into(), id: 9 }] { assert_eq!(Source::from_word(&s.word()), Some(s.clone())); assert!(is_key(&key_for(&s))); }
+    }
+
+    #[test]
+    fn gamebanana_and_nexus_replies() {
+        let list = parse_gamebanana_list(r#"{"_aMetadata":{"_nRecordCount":2},"_aRecords":[
+            {"_idRow":11,"_sName":"Better Link","_aSubmitter":{"_sName":"Zora"},"_nLikeCount":4,"_nViewCount":900,"_tsDateModified":1764844903},
+            {"_idRow":12,"_sName":"Old","_bIsObsolete":true}]}"#).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].source.clone(), list[0].owner.as_str(), list[0].updated.as_str()), (Source::GameBanana(11), "Zora", "2025-12-04"));
+        let (name, _, files) = parse_gamebanana_mod(r#"{"_idRow":11,"_sName":"Better Link","_aFiles":[
+            {"_idRow":1,"_sFile":"old.otr","_nFilesize":5,"_sDownloadUrl":"https://gamebanana.com/dl/1","_tsDateAdded":10},
+            {"_idRow":2,"_sFile":"new.zip","_nFilesize":6,"_sDownloadUrl":"https://gamebanana.com/dl/2","_tsDateAdded":20},
+            {"_idRow":3,"_sFile":"tool.zip","_sDownloadUrl":"https://gamebanana.com/dl/3","_tsDateAdded":30,"_bContainsExe":true}]}"#).unwrap();
+        assert_eq!(name, "Better Link");
+        assert_eq!(pick_file(&files, &home("shipwright")).unwrap().id, 2);
+        let nx = parse_nexus_files(r#"{"files":[
+            {"file_id":5,"file_name":"a-1.zip","category_name":"MAIN","size_in_bytes":100,"uploaded_timestamp":1,"version":"1"},
+            {"file_id":6,"file_name":"a-0.zip","category_name":"OLD_VERSION","uploaded_timestamp":0},
+            {"file_id":7,"file_name":"opt.zip","category_name":"OPTIONAL","uploaded_timestamp":9}]}"#).unwrap();
+        assert_eq!(nx.len(), 2);
+        assert_eq!(pick_file(&nx, &home("x")).unwrap().id, 5);
+        assert_eq!(parse_nexus_link(r#"[{"name":"CDN","short_name":"cdn","URI":"https://cf-files.nexusmods.com/x.zip?md5=1"}]"#).as_deref(), Some("https://cf-files.nexusmods.com/x.zip?md5=1"));
+        assert_eq!(nexus_link_url("d", 1, 2, Some(("k", 3))), "https://api.nexusmods.com/v1/games/d/mods/1/files/2/download_link.json?key=k&expires=3");
     }
 
     #[test]

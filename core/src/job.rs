@@ -2,7 +2,7 @@
 //! One graft (install or update) as steps, without any I/O: ask GitHub for the
 //! release, pick the file, find its checksum, download it while hashing, check the
 //! hash, unpack. main.rs moves the bytes; the host tests drive it with canned replies.
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::library::Checked;
@@ -21,6 +21,8 @@ pub enum Step {
     Release,
     /// Fetching the developer's checksum file.
     Sums,
+    /// Asking the mod site for the file's download address.
+    Link,
     /// Downloading the release file.
     File,
     /// Unpacking into the game's folder (main.rs does it, then calls `unpacked`).
@@ -48,15 +50,15 @@ pub enum Target {
     Game,
     /// A mod of `game`, kept under `key`.
     Mod { game: String, key: String, source: mods::Source },
-    /// The list of a Thunderstore community's mods for `game`; the list ends up in
-    /// [`Job::packages`] and nothing is downloaded.
-    ModList { game: String, community: String },
+    /// A mod site's list for `game`; the list ends up in [`Job::packages`] and
+    /// nothing is downloaded.
+    ModList { game: String, site: mods::Site },
 }
 
 /// The job id of a mod: never a game's id, which has no `~`.
 pub fn mod_job_id(game: &str, key: &str) -> String { alloc::format!("{game}~{key}") }
-/// The job id of a game's mod list.
-pub fn list_job_id(game: &str) -> String { alloc::format!("{game}~mods") }
+/// The job id of a game's list from a mod site (also the list's key in the window).
+pub fn list_job_id(game: &str, site: &mods::Site) -> String { alloc::format!("{game}~list-{}", site.word()) }
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -86,21 +88,24 @@ pub struct Job {
     pub tag: String,
     /// A mod list job's packages, once fetched.
     pub packages: Option<Vec<Package>>,
-    /// A Thunderstore download's address, for Try Again (redirects change `url`).
+    /// The first address, for Try Again (redirects change `url`).
     start: String,
+    /// A mod file's name, when it isn't a release asset (GameBanana, Nexus Mods).
+    pub file_name: String,
 }
 
 impl Job {
     pub fn new(id: &str, title: &str, repo: &str, now_ms: u64) -> Job {
         Job { id: id.into(), title: title.into(), repo: repo.into(), step: Step::Release, release: None, asset: None, expected: None,
             checked: Checked::Unchecked, got: 0, total: 0, sha256: None, url: release::latest_url(repo), redirects: 0, hasher: Hasher::new(), started_ms: now_ms, installed: None, up_to_date: false,
-            target: Target::Game, tag: String::new(), packages: None, start: String::new() }
+            target: Target::Game, tag: String::new(), packages: None, start: String::new(), file_name: String::new() }
     }
-    /// Fetches the mods a Thunderstore community offers for `game`.
-    pub fn mod_list(game: &str, community: &str, now_ms: u64) -> Job {
-        let mut j = Job::new(&list_job_id(game), "Mods", "", now_ms);
-        j.url = mods::thunderstore_list_url(community);
-        j.target = Target::ModList { game: game.into(), community: community.into() };
+    /// Fetches a mod site's list for `game`.
+    pub fn mod_list(game: &str, site: &mods::Site, now_ms: u64) -> Job {
+        let mut j = Job::new(&list_job_id(game, site), site.name(), "", now_ms);
+        j.url = site.list_url();
+        j.start = j.url.clone();
+        j.target = Target::ModList { game: game.into(), site: site.clone() };
         j
     }
     /// Downloads a Thunderstore package for `game`. Thunderstore lists no checksum, so
@@ -116,39 +121,45 @@ impl Job {
         j.step = Step::File;
         j
     }
-    /// A mod from the newest release of GitHub `repo`.
-    pub fn mod_github(game: &str, repo: &str, now_ms: u64) -> Job {
-        let source = mods::Source::GitHub(repo.into());
-        let key = mods::key_for(&source);
-        let mut j = Job::new(&mod_job_id(game, &key), repo.rsplit('/').next().unwrap_or(repo), repo, now_ms);
-        j.target = Target::Mod { game: game.into(), key, source };
+    /// A mod from GitHub (newest release), GameBanana, Nexus Mods or a plain address.
+    /// A Thunderstore package goes through [`Job::mod_package`] (it needs the list).
+    pub fn mod_source(game: &str, source: &mods::Source, now_ms: u64) -> Job {
+        let key = mods::key_for(source);
+        let title = match source { mods::Source::GitHub(r) => r.rsplit('/').next().unwrap_or(r).to_string(), _ => key.clone() };
+        let mut j = Job::new(&mod_job_id(game, &key), &title, if let mods::Source::GitHub(r) = source { r } else { "" }, now_ms);
+        match source.first_url() {
+            Some(u) => j.url = u,
+            None => { if let mods::Source::Url(u) = source { j.url = u.clone(); } j.step = Step::File; }
+        }
+        j.start = j.url.clone();
+        j.target = Target::Mod { game: game.into(), key, source: source.clone() };
         j
     }
-    /// A mod from a plain https address.
-    pub fn mod_url(game: &str, url: &str, now_ms: u64) -> Job {
-        let source = mods::Source::Url(url.into());
-        let key = mods::key_for(&source);
-        let mut j = Job::new(&mod_job_id(game, &key), &key, "", now_ms);
-        j.url = url.into();
-        j.target = Target::Mod { game: game.into(), key, source };
-        j.step = Step::File;
+    /// One Nexus Mods file from an `nxm://` link.
+    pub fn mod_nxm(game: &str, domain: &str, id: u64, file: u64, key: &str, expires: u64, now_ms: u64) -> Job {
+        let source = mods::Source::Nexus { domain: domain.into(), id };
+        let mut j = Job::mod_source(game, &source, now_ms);
+        j.url = mods::nexus_link_url(domain, id, file, Some((key, expires)));
+        j.start = j.url.clone();
+        j.step = Step::Link;
         j
     }
     /// The same job again, from the start (Try Again).
     pub fn again(&self, now_ms: u64) -> Job {
         match &self.target {
             Target::Game => match &self.installed { Some(v) => Job::update(&self.id, &self.title, &self.repo, v, now_ms), None => Job::new(&self.id, &self.title, &self.repo, now_ms) },
-            Target::ModList { game, community } => Job::mod_list(game, community, now_ms),
-            Target::Mod { game, source: mods::Source::GitHub(repo), .. } => Job::mod_github(game, repo, now_ms),
-            Target::Mod { game, source: mods::Source::Url(u), .. } => Job::mod_url(game, u, now_ms),
-            Target::Mod { source: mods::Source::Thunderstore { .. }, .. } => {
-                let mut j = self.clone();
-                j.url = self.start.clone();
-                j.step = Step::File; j.got = 0; j.total = 0; j.sha256 = None; j.redirects = 0; j.hasher = Hasher::new(); j.started_ms = now_ms;
+            Target::ModList { game, site } => Job::mod_list(game, site, now_ms),
+            Target::Mod { .. } => {
+                let first = match (&self.target, self.start.contains("download_link.json?")) { (_, true) => Step::Link, (Target::Mod { source, .. }, _) if source.first_url().is_some() => Step::Release, _ => Step::File };
+                let mut j = Job { url: self.start.clone(), step: first, release: None, asset: None, expected: None, checked: Checked::Unchecked, got: 0, total: 0, sha256: None,
+                    redirects: 0, hasher: Hasher::new(), started_ms: now_ms, up_to_date: false, ..self.clone() };
+                if j.step != Step::File { j.file_name.clear(); }
                 j
             }
         }
     }
+    /// The secret a request to `url` needs (Nexus Mods' API wants the person's key).
+    pub fn secret(&self) -> Option<mods::Secret> { self.url.starts_with("https://api.nexusmods.com/").then_some(mods::NEXUS_KEY) }
     /// The file name the download's address ends with (`mod.zip` from `…/mod.zip?x=1`).
     pub fn url_name(&self) -> String {
         let u = if self.start.is_empty() { self.url.as_str() } else { self.start.as_str() };
@@ -173,7 +184,7 @@ impl Job {
 
     pub fn want(&self) -> Want {
         match self.step {
-            Step::Release | Step::Sums => Want::Fetch(self.url.clone()),
+            Step::Release | Step::Sums | Step::Link => Want::Fetch(self.url.clone()),
             Step::File => Want::Download { url: self.url.clone(), max: if self.total > 0 { self.total } else { 8 << 30 } },
             Step::Unpack => Want::Unpack,
             _ => Want::Nothing,
@@ -197,11 +208,46 @@ impl Job {
     pub fn fetched(&mut self, status: u16, body: &[u8]) {
         match self.step {
             Step::Release if matches!(self.target, Target::ModList { .. }) => {
-                if status != 200 { return self.fail(alloc::format!("Thunderstore answered {status}")); }
-                match mods::parse_packages(&String::from_utf8_lossy(body)) {
+                let Target::ModList { site, .. } = &self.target else { return };
+                if status != 200 { return self.fail(alloc::format!("{} answered {status}", site.name())); }
+                match site.parse(&String::from_utf8_lossy(body)) {
                     Ok(list) => { self.packages = Some(list); self.step = Step::Done; }
                     Err(e) => self.fail(e),
                 }
+            }
+            Step::Release if matches!(&self.target, Target::Mod { source: mods::Source::GameBanana(_) | mods::Source::Nexus { .. }, .. }) => {
+                let Target::Mod { game, source, .. } = self.target.clone() else { return };
+                let nexus = matches!(source, mods::Source::Nexus { .. });
+                if nexus && (status == 401 || status == 403) { return self.fail("Nexus Mods refused the API key in Leeloo's keychain: check it there"); }
+                if status == 404 { return self.fail(alloc::format!("{} has no such mod", source.site())); }
+                if status == 429 { return self.fail(alloc::format!("{}'s limit for now is used up; try again later", source.site())); }
+                let text = String::from_utf8_lossy(body);
+                let (name, version, files) = if nexus {
+                    match mods::parse_nexus_files(&text) { Ok(f) => (String::new(), String::new(), f), Err(e) => return self.fail(e) }
+                } else {
+                    match mods::parse_gamebanana_mod(&text) { Ok(t) => t, Err(e) => return self.fail(e) }
+                };
+                let Some(f) = mods::pick_file(&files, &mods::home(&game)).cloned() else { return self.fail(alloc::format!("The mod has no file this game can use on {}", source.site())) };
+                if !name.is_empty() { self.title = name; }
+                self.tag = if !f.version.is_empty() { f.version.clone() } else if !version.is_empty() { version } else { alloc::format!("file {}", f.id) };
+                if self.installed.as_deref() == Some(self.tag.as_str()) { self.up_to_date = true; self.step = Step::Done; return; }
+                self.file_name = f.name.clone();
+                self.total = 0;
+                self.redirects = 0;
+                match &source {
+                    mods::Source::Nexus { domain, id } => { self.url = mods::nexus_link_url(domain, *id, f.id, None); self.step = Step::Link; }
+                    _ => { self.url = f.url.clone(); self.step = Step::File; }
+                }
+            }
+            Step::Link => {
+                if status == 403 { return self.fail("Nexus Mods only gives download addresses to Premium members: use the mod's \"Mod Manager Download\" button and paste that nxm:// link"); }
+                if status == 401 { return self.fail("Nexus Mods refused the API key in Leeloo's keychain: check it there"); }
+                if status == 410 { return self.fail("The nxm:// link has expired: press \"Mod Manager Download\" on Nexus Mods again"); }
+                let Some(u) = mods::parse_nexus_link(&String::from_utf8_lossy(body)) else { return self.fail("Nexus Mods gave no download address") };
+                if self.file_name.is_empty() { self.file_name = u.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").into(); }
+                self.url = u;
+                self.redirects = 0;
+                self.step = Step::File;
             }
             Step::Release => {
                 let text = String::from_utf8_lossy(body);
@@ -288,8 +334,12 @@ impl Job {
     /// `12.5 MB of 40 MB`, `Checking…`.
     pub fn words(&self) -> String {
         match &self.step {
-            Step::Release if matches!(self.target, Target::ModList { .. }) => "Asking Thunderstore for its mods…".into(),
-            Step::Release => "Asking GitHub for the newest release…".into(),
+            Step::Release => match &self.target {
+                Target::ModList { site, .. } => alloc::format!("Asking {} for its mods…", site.name()),
+                Target::Mod { source: s @ (mods::Source::GameBanana(_) | mods::Source::Nexus { .. }), .. } => alloc::format!("Asking {} for the mod's files…", s.site()),
+                _ => "Asking GitHub for the newest release…".into(),
+            },
+            Step::Link => "Asking for the download address…".into(),
             Step::Sums => "Fetching the checksum…".into(),
             Step::File if self.total > 0 => alloc::format!("{} of {}", crate::library::size(self.got), crate::library::size(self.total)),
             Step::File => alloc::format!("{} downloaded", crate::library::size(self.got)),

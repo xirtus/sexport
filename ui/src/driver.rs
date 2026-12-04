@@ -46,8 +46,11 @@ pub trait Platform {
     /// A line for the system log (gates read these).
     fn log(&mut self, line: &str);
     /// Starts a GET of `url`. `api`: a JSON API (GitHub's headers go with it).
-    /// At most `max` body bytes. One exchange at a time.
-    fn net_start(&mut self, url: &str, api: bool, max: usize) -> Result<(), String>;
+    /// At most `max` body bytes. One exchange at a time. `secret`: a header whose
+    /// value the platform fills in from the system keychain (Leeloo Multipass on
+    /// SexOS); Sexport never sees it. Without that keychain, refuse with words
+    /// that say so.
+    fn net_start(&mut self, url: &str, api: bool, max: usize, secret: Option<mods::Secret>) -> Result<(), String>;
     fn net_poll(&mut self) -> NetEvent;
     fn net_cancel(&mut self);
     /// True when the exchange has had nothing for a while: let the window have a turn.
@@ -142,7 +145,7 @@ impl Driver {
     fn collect_lists(&mut self, ui: &mut Ui) {
         let mut got = false;
         for j in self.s.queue.jobs.iter_mut() {
-            if let (Target::ModList { game, .. }, Step::Done, Some(list)) = (&j.target, &j.step, j.packages.take()) { self.s.mod_lists.insert(game.clone(), list); got = true; }
+            if let (Target::ModList { game, site }, Step::Done, Some(list)) = (&j.target, &j.step, j.packages.take()) { self.s.mod_lists.insert(job::list_job_id(game, site), list); got = true; }
         }
         if got {
             self.s.queue.jobs.retain(|j| !(matches!(j.target, Target::ModList { .. }) && j.step == Step::Done));
@@ -162,13 +165,14 @@ impl Driver {
                     match want {
                         Want::Fetch(url) => {
                             let max = self.job().map_or(job::API_MAX, |j| j.fetch_max());
-                            match p.net_start(&url, true, max) { Ok(()) => self.net = Net::Fetch { status: 0, body: Vec::new() }, Err(e) => { self.fail(p, e); break; } }
+                            let secret = self.job().and_then(|j| j.secret());
+                            match p.net_start(&url, true, max, secret) { Ok(()) => self.net = Net::Fetch { status: 0, body: Vec::new() }, Err(e) => { self.fail(p, e); break; } }
                         }
                         Want::Download { url, max } => {
                             let part = part_of(&self.job().map(|j| j.id.clone()).unwrap_or_default());
                             let made = disk::mkdirs(p.disk(), library::DOWNLOADS).and_then(|_| p.disk().create(&part));
                             if let Err(e) = made { self.fail(p, e); break; }
-                            match p.net_start(&url, false, max as usize + 4096) { Ok(()) => self.net = Net::Download { part, head: false }, Err(e) => { self.fail(p, e); break; } }
+                            match p.net_start(&url, false, max as usize + 4096, None) { Ok(()) => self.net = Net::Download { part, head: false }, Err(e) => { self.fail(p, e); break; } }
                         }
                         Want::Unpack | Want::Nothing => break,
                     }
@@ -288,6 +292,7 @@ impl Driver {
         // The file's name says how it is packed: a release asset's, or the address's last part.
         let name = match (&j.release, j.asset) {
             (Some(r), Some((i, _))) => r.assets[i].name.clone(),
+            _ if !j.file_name.is_empty() => j.file_name.clone(),
             _ => match source {
                 mods::Source::Thunderstore { package, .. } => alloc::format!("{package}.zip"),
                 _ => j.url_name(),
@@ -299,12 +304,13 @@ impl Driver {
         let _ = p.disk().remove(&part);
         match res {
             Ok(got) => {
-                let needs = match (source, self.s.mod_lists.get(game)) {
+                let ts_list = match source { mods::Source::Thunderstore { community, .. } => self.s.mod_lists.get(&job::list_job_id(game, &mods::Site::Thunderstore(community.clone()))), _ => None };
+                let needs = match (source, ts_list) {
                     (mods::Source::Thunderstore { package, .. }, Some(list)) => list.iter().find(|p| &p.full_name == package).map(|p| p.deps.clone()).unwrap_or_default(),
                     _ => old.as_ref().map(|m| m.needs.clone()).unwrap_or_default(),
                 };
                 let title = match source {
-                    mods::Source::Thunderstore { .. } => j.title.clone(),
+                    mods::Source::Thunderstore { .. } | mods::Source::GameBanana(_) => j.title.clone(),
                     _ => old.as_ref().map(|m| m.title.clone()).unwrap_or(j.title.clone()),
                 };
                 let m = mods::Mod {
@@ -474,37 +480,39 @@ impl Driver {
             Do::SaveLibrary => self.save_library(p),
             Do::Quit => return true,
             Do::LoadMods(game) => {
-                let Some(c) = mods::home(&game).community else { return false };
-                let id = job::list_job_id(&game);
-                if self.s.queue.busy(&id) { return false; }
-                self.s.queue.add(Job::mod_list(&game, c, p.ticks_ms()));
+                for site in mods::sites(&game) {
+                    let id = job::list_job_id(&game, &site);
+                    if !self.s.queue.busy(&id) && !self.s.mod_lists.contains_key(&id) { self.s.queue.add(Job::mod_list(&game, &site, p.ticks_ms())); }
+                }
                 self.s.jobs_changed(ui, true);
             }
             Do::GraftMod { game, package } => self.graft_package(ui, p, &game, &package),
-            Do::ModFromGitHub { game, repo } => {
-                let j = Job::mod_github(&game, &repo, p.ticks_ms());
-                self.queue_mod(ui, j);
-            }
-            Do::ModFromUrl { game, url } => {
-                let j = Job::mod_url(&game, &url, p.ticks_ms());
-                self.queue_mod(ui, j);
-            }
+            Do::AddMod { game, link } => match mods::parse_link(&link) {
+                Some(mods::Link::Source(mods::Source::Thunderstore { community, package })) => {
+                    let site = mods::Site::Thunderstore(community.clone());
+                    if mods::home(&game).community != Some(community.as_str()) { self.s.say(ui, "That Thunderstore mod is for another game"); return false; }
+                    if !self.s.mod_lists.contains_key(&job::list_job_id(&game, &site)) { self.s.say(ui, "Thunderstore's list is still loading; try again in a moment"); return self.act(ui, p, Do::LoadMods(game)); }
+                    self.graft_package(ui, p, &game, &package);
+                }
+                Some(mods::Link::Source(src)) => { let j = Job::mod_source(&game, &src, p.ticks_ms()); self.queue_mod(ui, j); }
+                Some(mods::Link::Nxm { domain, id, file, key, expires }) => { let j = Job::mod_nxm(&game, &domain, id, file, &key, expires, p.ticks_ms()); self.queue_mod(ui, j); }
+                None => self.s.say(ui, "Sexport can't graft a mod from that link"),
+            },
             Do::UpdateMod { game, key } => {
                 let Some(m) = self.s.library.mods_of(&game).find(|m| m.key == key).cloned() else { return false };
                 match &m.source {
-                    mods::Source::Thunderstore { package, .. } => {
-                        if !self.s.mod_lists.contains_key(&game) {
+                    mods::Source::Thunderstore { package, community } => {
+                        if !self.s.mod_lists.contains_key(&job::list_job_id(&game, &mods::Site::Thunderstore(community.clone()))) {
                             self.s.say(ui, "Thunderstore's list is still loading; try again in a moment");
                             return self.act(ui, p, Do::LoadMods(game));
                         }
                         self.graft_package(ui, p, &game, &package.clone());
                     }
-                    mods::Source::GitHub(repo) => {
-                        let mut j = Job::mod_github(&game, repo, p.ticks_ms());
-                        j.installed = Some(m.version.clone());
+                    src => {
+                        let mut j = Job::mod_source(&game, src, p.ticks_ms());
+                        if !matches!(src, mods::Source::Url(_)) { j.installed = Some(m.version.clone()); }
                         self.queue_mod(ui, j);
                     }
-                    mods::Source::Url(u) => { let j = Job::mod_url(&game, u, p.ticks_ms()); self.queue_mod(ui, j); }
                 }
             }
             Do::ToggleMod { game, key, on } => {
@@ -549,7 +557,8 @@ impl Driver {
 
     /// A Thunderstore package and the packages it needs that aren't grafted yet.
     fn graft_package(&mut self, ui: &mut Ui, p: &mut dyn Platform, game: &str, package: &str) {
-        let (Some(c), Some(list)) = (mods::home(game).community, self.s.mod_lists.get(game)) else { return };
+        let Some(c) = mods::home(game).community else { return };
+        let Some(list) = self.s.mod_lists.get(&job::list_job_id(game, &mods::Site::Thunderstore(c.into()))) else { return };
         let have: BTreeSet<String> = self.s.library.mods_of(game).map(|m| m.key.clone()).collect();
         let (order, missing) = mods::with_deps(list, package, &|n| have.contains(n));
         let jobs: Vec<Job> = order.iter().map(|pkg| Job::mod_package(game, c, pkg, p.ticks_ms())).collect();
