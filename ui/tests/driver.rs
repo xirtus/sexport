@@ -66,6 +66,7 @@ impl Platform for Fake {
     fn export(&mut self, _from: &str, _name: &str) -> Result<bool, String> { Ok(false) }
     fn show_folder(&mut self, _path: &str) -> bool { true }
     fn decode_image(&mut self, _bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> { None }
+    fn fullscreen(&mut self, on: bool) { self.log.push(format!("fullscreen {on}")); }
     fn seal(&mut self, from: &str, to: &str) -> Result<(), String> {
         let mut data = b"SEALED:".to_vec();
         data.extend(disk::read_all(&mut self.disk, from, 1 << 30)?);
@@ -428,4 +429,38 @@ fn steam_and_epic_libraries_show_beside_sexports_own() {
     let dr = Driver::start(&mut ui, &mut p);
     assert_eq!((dr.s.owned.len(), dr.s.steam_id), (2, Some(76561197960287930)));
     assert!(p.disk.size("/data/sexport/epic-import.json").is_none());
+}
+
+#[test]
+fn big_picture_plays_with_a_controller_and_goes_full_screen() {
+    use sexport_ui::app::Pad;
+    let mut ui = Ui::new(1280, 800, Theme::dark(), Strings::new("en"));
+    let mut p = Fake::new();
+    let mut dr = Driver::start(&mut ui, &mut p);
+    dr.act(&mut ui, &mut p, Do::Graft { id: "b".into(), title: "B".into(), repo: "a/b".into() });
+    graft_b(&mut dr, &mut ui, &mut p, "https://api.github.com/repos/a/b/releases/latest", "v1");
+    // Start opens Big Picture, full screen.
+    dr.pad(&mut ui, &mut p, Pad::Start);
+    assert!(dr.s.big.is_some());
+    assert!(p.log.iter().any(|l| l == "fullscreen true"));
+    // The game that plays here comes first; A then A plays it.
+    let first = dr.s.buttons(&ui).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+    assert_eq!(first.first().map(String::as_str), Some("Play"), "{first:?}");
+    dr.pad(&mut ui, &mut p, Pad::A);
+    assert_eq!(dr.s.big.as_ref().unwrap().action, Some(0));
+    dr.pad(&mut ui, &mut p, Pad::A);
+    assert!(p.log.iter().any(|l| l == "launch /data/sexport/games/b/game"), "{:?}", p.log);
+    // B backs out of the actions, B again leaves Big Picture.
+    dr.pad(&mut ui, &mut p, Pad::B);
+    assert_eq!(dr.s.big.as_ref().unwrap().action, None);
+    dr.pad(&mut ui, &mut p, Pad::Right);
+    assert_eq!(dr.s.big.as_ref().unwrap().game, 1);
+    dr.pad(&mut ui, &mut p, Pad::B);
+    assert!(dr.s.big.is_none());
+    assert!(p.log.iter().any(|l| l == "fullscreen false"));
+    // The keyboard stands in for a controller: Shift+F11 command, then Escape's command.
+    dr.on(&mut ui, &mut p, &weft::Response::Command("sexport.bigpicture".into()));
+    assert!(dr.s.big.is_some());
+    dr.on(&mut ui, &mut p, &weft::Response::Command("sexport.big.start".into()));
+    assert!(dr.s.big.is_none());
 }

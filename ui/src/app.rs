@@ -103,7 +103,7 @@ enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(Strin
     Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String),
     UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String),
     CloudSetup, CloudRefresh, CloudUpload, CloudDownload(String), GraftElsewhere(String), Forget(String),
-    SteamConnect, SteamRefresh, EpicImport }
+    SteamConnect, SteamRefresh, EpicImport, Big(usize) }
 
 /// Which games the library shows: all, favourites, or one of the person's collections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,7 +230,29 @@ pub struct Sexport {
     mod_query: String,
     /// Shown in the status bar until the next change.
     pub note: String,
+    /// Big Picture, while it shows.
+    pub big: Option<Big>,
+    big_root: Id,
+    /// What Big Picture hides: the top bar, the split, the status line.
+    chrome: Vec<(Id, Layout)>,
 }
+
+/// A controller's buttons (or the keys standing in for them) in Big Picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pad { Up, Down, Left, Right, A, B, Start }
+
+/// Where Big Picture's selection is: a game on the shelf, or one of its actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Big { pub game: usize, pub action: Option<usize> }
+
+const BIG_KEYS: [(&str, &str, &str); 7] = [
+    ("sexport.big.up", "Up", "Up"), ("sexport.big.down", "Down", "Down"), ("sexport.big.left", "Left", "Left"), ("sexport.big.right", "Right", "Right"),
+    ("sexport.big.a", "Select", "Enter"), ("sexport.big.b", "Back", "Backspace"), ("sexport.big.start", "Leave Big Picture", "Escape"),
+];
+
+/// What a Big Picture action does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BigAct { Play, Backup, Favourite, Update, Leave }
 
 fn cmd(ui: &mut Ui, id: &str, label: &str, keys: Option<&str>, icon: Option<&str>) {
     let mut c = Command::new(id, label);
@@ -254,7 +276,9 @@ impl Sexport {
         cmd(ui, "sexport.updateall", "Check All for Updates", Some("Shift+F5"), Some("refresh"));
         cmd(ui, "sexport.verify", "Verify Files", None, None);
         cmd(ui, "sexport.find", "Find a Game", Some("Ctrl+F"), Some("search"));
-        cmd(ui, "sexport.bigpicture", "Big Picture Mode (coming)", None, None);
+        cmd(ui, "sexport.bigpicture", "Big Picture Mode", Some("Shift+F11"), Some("gamepad"));
+        // Big Picture's keys, on only while it shows (a controller's buttons come as `pad`).
+        for (id, label, key) in BIG_KEYS { cmd(ui, id, label, Some(key), None); ui.commands.set_enabled(id, false); }
         cmd(ui, "sexport.play", "Play", Some("Ctrl+Enter"), None);
         cmd(ui, "sexport.update", "Check for Update", Some("F5"), Some("refresh"));
         cmd(ui, "sexport.backup", "Back Up Saves", Some("Ctrl+B"), Some("save"));
@@ -263,10 +287,9 @@ impl Sexport {
         cmd(ui, "sexport.folder", "Show Files in Loom", None, Some("folder"));
         cmd(ui, "sexport.prune", "Prune…", Some("Delete"), Some("trash"));
         cmd(ui, "sexport.about", "About Sexport", None, Some("info"));
-        ui.commands.set_enabled("sexport.bigpicture", false);
         let root = ui.root();
         ui.set_layout(root, Layout::column());
-        ui.menubar(root, vec![
+        let menubar = ui.menubar(root, vec![
             Menu::new("File").command("sexport.add").command("sexport.import").separator().command("sexport.quit"),
             Menu::new("View").command("sexport.library").command("sexport.catalog").command("sexport.downloads").command("sexport.storage").command("sexport.owned").separator().command("sexport.find").command("sexport.bigpicture").separator().command("weft.palette"),
             Menu::new("Game").command("sexport.play").command("sexport.update").command("sexport.updateall").command("sexport.verify").command("sexport.backup").command("sexport.favourite").separator().command("sexport.cover").command("sexport.folder").separator().command("sexport.prune"),
@@ -300,15 +323,21 @@ impl Sexport {
         let pane = ui.group(split, Layout::column().fill());
         let main = ui.scroll(pane);
         ui.set_layout(main, Layout::column().fill());
+        // Big Picture: one dark page over everything, hidden until asked for.
+        let big_root = ui.panel(root, Fill::Window, Layout::default().width(0.0).height(0.0));
+        ui.set_visible(big_root, false);
         let status = ui.text(root, "", TextStyle::Caption);
         ui.set_layout(status, Layout::default().fill_width().padding_xy(14.0, 4.0));
         ui.set_label(status, "Status");
+        // With the layouts they have when shown (Weft still lays out hidden widgets, so
+        // Big Picture also folds them to nothing).
+        let chrome = vec![(menubar, Layout::default().fill_width()), (top, Layout::row().gap(6.0).padding_xy(14.0, 8.0).fill_width()), (split, Layout::row().fill()), (status, Layout::default().fill_width().padding_xy(14.0, 4.0))];
         let nav: [(Id, Page); 3] = [nav[0].clone(), nav[1].clone(), nav[2].clone()];
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
             asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None, asking_args: None, asking_collections: None,
             shelf: Shelf::All, fullscreen_switch: None, cloud: cloud::Settings::default(), elsewhere: Library::default(), owned: Vec::new(), steam_id: None, owned_words: String::new(), asking_steam: None, cloud_list: None, cloud_words: String::new(), asking_cloud: None, cloud_switch: None, verified: BTreeMap::new(), rooms: None,
-            mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
+            mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new(), big: None, big_root, chrome };
         s.cols = s.columns(ui);
         s.refresh(ui);
         s
@@ -340,6 +369,7 @@ impl Sexport {
 
     /// Builds the page again (after a change to the library, the page or the search).
     pub fn refresh(&mut self, ui: &mut Ui) {
+        if self.big.is_some() { return self.big_page(ui); }
         self.fill_side(ui);
         for (b, p) in &self.nav {
             let here = match (&self.page, p) { (Page::Game(_) | Page::Mods(_) | Page::Storage | Page::Owned, Page::Library) => true, (a, b) => a == b };
@@ -711,6 +741,128 @@ impl Sexport {
             self.button(ui, row, "Import…", ButtonStyle::Flat, Action::Import(id.into()));
             self.cloud_saves(ui, saves, id);
         }
+    }
+
+    /// Shows or leaves Big Picture: the library as large art, for a controller and a TV.
+    pub fn set_big(&mut self, ui: &mut Ui, on: bool) {
+        if on == self.big.is_some() { return; }
+        let at = match &self.page { Page::Game(id) => self.big_games().iter().position(|g| &g.id == id).unwrap_or(0), _ => 0 };
+        self.big = on.then_some(Big { game: at, action: None });
+        for (c, l) in self.chrome.clone() {
+            ui.set_visible(c, !on);
+            ui.set_layout(c, if on { Layout::default().width(0.0).height(0.0) } else { l });
+        }
+        ui.set_visible(self.big_root, on);
+        ui.set_layout(self.big_root, if on { Layout::column().gap(18.0).padding(36.0).fill() } else { Layout::default().width(0.0).height(0.0) });
+        for (id, _, _) in BIG_KEYS { ui.commands.set_enabled(id, on); }
+        ui.focus(None);
+        if on { self.big_page(ui); } else { ui.clear(self.big_root); self.refresh(ui); }
+    }
+
+    /// The shelf: games that play here first (last played first), then the rest.
+    fn big_games(&self) -> Vec<Game> {
+        let mut v: Vec<Game> = self.library.sorted().into_iter().cloned().collect();
+        v.sort_by_key(|g| (g.runs != Runs::Here, core::cmp::Reverse(g.last_played_ms)));
+        v
+    }
+
+    fn big_actions(&self, g: &Game) -> Vec<(String, BigAct)> {
+        let mut v = Vec::new();
+        if g.runs == Runs::Here && !self.queue.busy(&g.id) { v.push(("Play".into(), BigAct::Play)); }
+        if !g.is_system() && !g.repo.is_empty() { v.push(("Check for Update".into(), BigAct::Update)); }
+        if !g.is_system() { v.push(("Back Up Saves".into(), BigAct::Backup)); }
+        v.push((if g.favourite { "Unfavourite" } else { "Favourite" }.into(), BigAct::Favourite));
+        v.push(("Leave Big Picture".into(), BigAct::Leave));
+        v
+    }
+
+    /// A controller button in Big Picture.
+    pub fn pad(&mut self, ui: &mut Ui, p: Pad) -> Vec<Do> {
+        let Some(mut b) = self.big.clone() else { return Vec::new() };
+        let games = self.big_games();
+        if games.is_empty() { if matches!(p, Pad::B | Pad::Start) { self.set_big(ui, false); } return Vec::new(); }
+        b.game = b.game.min(games.len() - 1);
+        let g = games[b.game].clone();
+        let acts = self.big_actions(&g);
+        let mut out = Vec::new();
+        match (p, b.action) {
+            (Pad::Start, _) => { self.set_big(ui, false); return out; }
+            (Pad::Left, None) => b.game = b.game.saturating_sub(1),
+            (Pad::Right, None) => b.game = (b.game + 1).min(games.len() - 1),
+            (Pad::Down, None) => b.action = Some(0),
+            (Pad::A, None) => b.action = Some(0),
+            (Pad::B, None) => { self.set_big(ui, false); return out; }
+            (Pad::Left, Some(i)) => b.action = Some(i.saturating_sub(1)),
+            (Pad::Right, Some(i)) => b.action = Some((i + 1).min(acts.len() - 1)),
+            (Pad::Up | Pad::B, Some(_)) => b.action = None,
+            (Pad::Down, Some(_)) => {}
+            (Pad::Up, None) => {}
+            (Pad::A, Some(i)) => match acts.get(i).map(|a| a.1.clone()) {
+                Some(BigAct::Play) => out.push(Do::Play(g.id.clone())),
+                Some(BigAct::Backup) => out.push(Do::Backup(g.id.clone())),
+                Some(BigAct::Update) => out.push(Do::Update(g.id.clone())),
+                Some(BigAct::Favourite) => {
+                    if let Some(x) = self.library.get_mut(&g.id) { x.favourite = !x.favourite; }
+                    out.push(Do::SaveLibrary);
+                }
+                Some(BigAct::Leave) => { self.set_big(ui, false); return out; }
+                None => {}
+            },
+        }
+        if b.action.is_some() && b.game != self.big.as_ref().map_or(0, |x| x.game) { b.action = None; }
+        self.big = Some(b);
+        self.big_page(ui);
+        out
+    }
+
+    fn big_page(&mut self, ui: &mut Ui) {
+        let root = self.big_root;
+        ui.clear(root);
+        self.actions.clear();
+        let Some(b) = self.big.clone() else { return };
+        let games = self.big_games();
+        let top = ui.group(root, Layout::row().gap(12.0).fill_width());
+        let brand = ui.text(top, "SEXPORT", TextStyle::Title);
+        ui.set_label(brand, "Sexport Big Picture");
+        ui.group(top, Layout::row().grow(1.0));
+        ui.text(top, &alloc::format!("{} games", games.len()), TextStyle::Heading);
+        if games.is_empty() {
+            ui.paragraph(root, "No games yet. Leave Big Picture to graft some from the catalog.");
+            return;
+        }
+        let at = b.game.min(games.len() - 1);
+        let g = &games[at];
+        let info = Info::of_game(g);
+        // The selected game, large: its banner, title and what can be done.
+        let hero = ui.group(root, Layout::row().gap(24.0).fill_width());
+        let art = self.banner(&info);
+        let img = ui.image(hero, cover::BANNER.0, cover::BANNER.1, art);
+        ui.set_layout(img, Layout::default().width(620.0).height(290.0));
+        let col = ui.group(hero, Layout::column().gap(10.0).grow(1.0));
+        ui.text(col, &g.title, TextStyle::Title);
+        let played = if g.played_ms >= 3_600_000 { alloc::format!("{} h played", g.played_ms / 3_600_000) } else if g.played_ms > 0 { alloc::format!("{} min played", g.played_ms / 60_000) } else { "Not played yet".into() };
+        let runs = if g.runs == Runs::Here { "Plays here" } else { "Runs through Crossdress" };
+        ui.text(col, &alloc::format!("{} · {runs} · {played}", info.system), TextStyle::Body);
+        let row = ui.row(col);
+        for (i, (label, _)) in self.big_actions(g).into_iter().enumerate() {
+            let style = if b.action == Some(i) { ButtonStyle::Primary } else { ButtonStyle::Flat };
+            self.button(ui, row, &label, style, Action::Big(i));
+        }
+        // The shelf: capsules around the selected one.
+        let shelf = ui.group(root, Layout::row().gap(18.0).fill_width());
+        ui.set_label(shelf, "Games");
+        let first = at.saturating_sub(3);
+        for (i, sg) in games.iter().enumerate().skip(first).take(8) {
+            let info = Info::of_game(sg);
+            let px = self.capsule(&info);
+            let wrap = if i == at && b.action.is_none() { ui.card(shelf, Layout::column().padding(6.0)) } else { ui.group(shelf, Layout::column().padding(6.0)) };
+            let img = ui.image(wrap, cover::CAPSULE.0, cover::CAPSULE.1, px);
+            let scale = if i == at { 1.15 } else { 1.0 };
+            ui.set_layout(img, Layout::default().width(CAPSULE_W * scale).height(CAPSULE_H * scale));
+            ui.set_label(img, &sg.title);
+        }
+        ui.group(root, Layout::column().grow(1.0));
+        ui.text(root, "A  Select     B  Back     Start  Leave Big Picture     ← →  Choose", TextStyle::Caption);
     }
 
     /// The games the person owns on Steam and Epic.
@@ -1148,6 +1300,7 @@ impl Sexport {
                 Vec::new()
             }
             Action::SteamRefresh => vec![Do::SteamRefresh],
+            Action::Big(i) => { if let Some(b) = self.big.as_mut() { b.action = Some(i); } self.pad(ui, Pad::A) }
             Action::EpicImport => vec![Do::EpicImport],
             Action::Forget(id) => vec![Do::Forget(id)],
             Action::CloudUpload => match (self.game_id(), self.selected_backup(ui)) { (Some(id), Some(backup)) => vec![Do::CloudUpload { id, backup }], _ => Vec::new() },
@@ -1163,6 +1316,14 @@ impl Sexport {
             ("sexport.catalog", _) => self.open(ui, Page::Catalog),
             ("sexport.downloads", _) => self.open(ui, Page::Downloads),
             ("sexport.storage", _) => self.open(ui, Page::Storage),
+            ("sexport.bigpicture", _) => { self.set_big(ui, true); Vec::new() }
+            ("sexport.big.up", _) => self.pad(ui, Pad::Up),
+            ("sexport.big.down", _) => self.pad(ui, Pad::Down),
+            ("sexport.big.left", _) => self.pad(ui, Pad::Left),
+            ("sexport.big.right", _) => self.pad(ui, Pad::Right),
+            ("sexport.big.a", _) => self.pad(ui, Pad::A),
+            ("sexport.big.b", _) => self.pad(ui, Pad::B),
+            ("sexport.big.start", _) => self.pad(ui, Pad::Start),
             ("sexport.owned", _) => self.open(ui, Page::Owned),
             ("sexport.updateall", _) => vec![Do::UpdateAll],
             ("sexport.verify", Some(id)) => vec![Do::Verify(id)],

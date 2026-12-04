@@ -70,6 +70,8 @@ pub trait Platform {
     /// Seals file `from` into `to` with a key the system keychain keeps for Sexport
     /// (never shown to it), for cloud saves. Refuse when there is no keychain.
     fn seal(&mut self, from: &str, to: &str) -> Result<(), String>;
+    /// Big Picture turned on or off: the window goes full screen (or back).
+    fn fullscreen(&mut self, on: bool);
     /// Opens what [`Platform::seal`] made (on this device or another of the person's).
     fn open(&mut self, from: &str, to: &str) -> Result<(), String>;
 }
@@ -467,9 +469,31 @@ impl Driver {
     /// Hands a window response to Sexport and carries out what it asks. Returns true
     /// when the person asked to quit.
     pub fn on(&mut self, ui: &mut Ui, p: &mut dyn Platform, r: &weft::Response) -> bool {
+        let was = self.s.big.is_some();
         let mut quit = false;
         for d in self.s.on(ui, r) { quit |= self.act(ui, p, d); }
+        self.big_changed(p, was);
         quit
+    }
+
+    /// A controller button (Big Picture): the platform sends these while Sexport has
+    /// the focus. Start opens Big Picture when it isn't showing.
+    pub fn pad(&mut self, ui: &mut Ui, p: &mut dyn Platform, b: crate::app::Pad) -> bool {
+        let was = self.s.big.is_some();
+        if !was {
+            if b == crate::app::Pad::Start { self.s.set_big(ui, true); }
+            self.big_changed(p, was);
+            return false;
+        }
+        let mut quit = false;
+        for d in self.s.pad(ui, b) { quit |= self.act(ui, p, d); }
+        self.big_changed(p, was);
+        quit
+    }
+
+    fn big_changed(&mut self, p: &mut dyn Platform, was: bool) {
+        let now = self.s.big.is_some();
+        if now != was { p.log(&alloc::format!("[sexport.bigpicture] on={}", now as u8)); p.fullscreen(now); }
     }
 
     /// Carries out one [`Do`]; true for [`Do::Quit`].
