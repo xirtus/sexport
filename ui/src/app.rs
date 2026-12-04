@@ -21,6 +21,7 @@ use crate::job::{self, Job, Queue, Step};
 use crate::mods::{self, Package};
 use crate::library::{self, Game, Library, Runs};
 use crate::saves::Backup;
+use crate::files::{Report, Room};
 
 /// What the program should do for the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,15 +62,28 @@ pub enum Do {
     UpdateMod { game: String, key: String },
     /// Remove a mod's files.
     PruneMod { game: String, key: String },
+    /// Look for newer releases of every grafted game and newer versions of every mod.
+    UpdateAll,
+    /// Check the game's files against the list made when it was grafted (`set_verify`).
+    Verify(String),
+    /// Download the grafted version again and unpack it over the game's files.
+    Repair(String),
+    /// The Storage page opened: measure each game (`set_room`).
+    Storage,
     Quit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String) }
+pub enum Page { Library, Catalog, Downloads, Game(String), Mods(String), Storage }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Nav(Page), Open(String), Play(String), Graft(String), Update(String), Cancel(String), Prune(String), Backup(String), Restore, Export, Import(String), Cover(String), Folder(String), Add, Retry(String),
-    Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String) }
+    Mods(String), GraftMod(String), GraftLink(String), AddMod, UpdateMod(String), UpdateAllMods, PruneMod(String), LoadMods(String),
+    UpdateAll, Filter(Shelf), Verify(String), Repair(String), Args(String), Collections(String) }
+
+/// Which games the library shows: all, favourites, or one of the person's collections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shelf { All, Favourites, Collection(String) }
 
 /// What a game's page and card show, from the library, the catalog or both.
 #[derive(Clone, Debug)]
@@ -157,6 +171,16 @@ pub struct Sexport {
     asking_restore: Option<(DialogId, String, String)>,
     asking_mod_link: Option<(DialogId, String)>,
     asking_mod_prune: Option<(DialogId, String, String)>,
+    asking_args: Option<(DialogId, String)>,
+    asking_collections: Option<(DialogId, String)>,
+    /// The library's shelf.
+    pub shelf: Shelf,
+    /// The game page's "Start full screen" switch.
+    fullscreen_switch: Option<Id>,
+    /// What Verify last found, by game.
+    pub verified: BTreeMap<String, Result<Report, String>>,
+    /// The Storage page's measures, once made.
+    pub rooms: Option<Vec<Room>>,
     /// Each Thunderstore community's packages, by game id, once fetched.
     pub mod_lists: BTreeMap<String, Vec<Package>>,
     /// The mod switches on the page: (switch, mod key).
@@ -174,7 +198,7 @@ fn cmd(ui: &mut Ui, id: &str, label: &str, keys: Option<&str>, icon: Option<&str
     ui.commands.add(c);
 }
 
-const GAME_COMMANDS: [&str; 7] = ["sexport.play", "sexport.update", "sexport.backup", "sexport.favourite", "sexport.cover", "sexport.folder", "sexport.prune"];
+const GAME_COMMANDS: [&str; 8] = ["sexport.play", "sexport.update", "sexport.verify", "sexport.backup", "sexport.favourite", "sexport.cover", "sexport.folder", "sexport.prune"];
 
 impl Sexport {
     pub fn build(ui: &mut Ui, library: Library) -> Sexport {
@@ -184,6 +208,9 @@ impl Sexport {
         cmd(ui, "sexport.library", "Library", Some("Ctrl+1"), None);
         cmd(ui, "sexport.catalog", "Catalog", Some("Ctrl+2"), None);
         cmd(ui, "sexport.downloads", "Downloads", Some("Ctrl+3"), None);
+        cmd(ui, "sexport.storage", "Storage", Some("Ctrl+4"), Some("disk"));
+        cmd(ui, "sexport.updateall", "Check All for Updates", Some("Shift+F5"), Some("refresh"));
+        cmd(ui, "sexport.verify", "Verify Files", None, None);
         cmd(ui, "sexport.find", "Find a Game", Some("Ctrl+F"), Some("search"));
         cmd(ui, "sexport.bigpicture", "Big Picture Mode (coming)", None, None);
         cmd(ui, "sexport.play", "Play", Some("Ctrl+Enter"), None);
@@ -199,8 +226,8 @@ impl Sexport {
         ui.set_layout(root, Layout::column());
         ui.menubar(root, vec![
             Menu::new("File").command("sexport.add").command("sexport.import").separator().command("sexport.quit"),
-            Menu::new("View").command("sexport.library").command("sexport.catalog").command("sexport.downloads").separator().command("sexport.find").command("sexport.bigpicture").separator().command("weft.palette"),
-            Menu::new("Game").command("sexport.play").command("sexport.update").command("sexport.backup").command("sexport.favourite").separator().command("sexport.cover").command("sexport.folder").separator().command("sexport.prune"),
+            Menu::new("View").command("sexport.library").command("sexport.catalog").command("sexport.downloads").command("sexport.storage").separator().command("sexport.find").command("sexport.bigpicture").separator().command("weft.palette"),
+            Menu::new("Game").command("sexport.play").command("sexport.update").command("sexport.updateall").command("sexport.verify").command("sexport.backup").command("sexport.favourite").separator().command("sexport.cover").command("sexport.folder").separator().command("sexport.prune"),
             Menu::new("Help").command("sexport.about"),
         ]);
         // The top bar: name, the three places, search.
@@ -237,7 +264,8 @@ impl Sexport {
         let nav: [(Id, Page); 3] = [nav[0].clone(), nav[1].clone(), nav[2].clone()];
         let mut s = Sexport { library, queue: Queue::default(), page: Page::Library, backups: Vec::new(), nav, search, side, side_ids: Vec::new(), main, status,
             actions: Vec::new(), progress: Vec::new(), backup_list: None, fav: None, cols: 0, capsules: BTreeMap::new(), banners: BTreeMap::new(), fonts: Fonts::new(),
-            asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None,
+            asking_repo: None, asking_prune: None, asking_restore: None, asking_mod_link: None, asking_mod_prune: None, asking_args: None, asking_collections: None,
+            shelf: Shelf::All, fullscreen_switch: None, verified: BTreeMap::new(), rooms: None,
             mod_lists: BTreeMap::new(), mod_switches: Vec::new(), mod_search: None, mod_query: String::new(), note: String::new() };
         s.cols = s.columns(ui);
         s.refresh(ui);
@@ -272,7 +300,7 @@ impl Sexport {
     pub fn refresh(&mut self, ui: &mut Ui) {
         self.fill_side(ui);
         for (b, p) in &self.nav {
-            let here = match (&self.page, p) { (Page::Game(_) | Page::Mods(_), Page::Library) => true, (a, b) => a == b };
+            let here = match (&self.page, p) { (Page::Game(_) | Page::Mods(_) | Page::Storage, Page::Library) => true, (a, b) => a == b };
             ui.set_button_style(*b, if here { ButtonStyle::Primary } else { ButtonStyle::Flat });
         }
         let on_game = matches!(self.page, Page::Game(_));
@@ -281,6 +309,7 @@ impl Sexport {
             let g = self.library.get(id);
             ui.commands.set_enabled("sexport.play", g.is_some_and(|g| g.runs == Runs::Here));
             ui.commands.set_enabled("sexport.update", g.is_some_and(|g| !g.is_system()));
+            ui.commands.set_enabled("sexport.verify", g.is_some_and(|g| !g.is_system()));
             ui.commands.set_enabled("sexport.prune", g.is_some_and(|g| !g.is_system()));
             ui.commands.set_enabled("sexport.backup", g.is_some_and(|g| !g.is_system()));
             ui.commands.set_checked("sexport.favourite", g.is_some_and(|g| g.favourite));
@@ -292,6 +321,7 @@ impl Sexport {
         self.fav = None;
         self.mod_switches.clear();
         self.mod_search = None;
+        self.fullscreen_switch = None;
         let page = self.page.clone();
         match page {
             Page::Library => self.library_page(ui),
@@ -299,6 +329,7 @@ impl Sexport {
             Page::Downloads => self.downloads_page(ui),
             Page::Game(id) => self.game_page(ui, &id),
             Page::Mods(id) => self.mods_page(ui, &id),
+            Page::Storage => self.storage_page(ui),
         }
         self.status_line(ui);
     }
@@ -373,11 +404,25 @@ impl Sexport {
     fn library_page(&mut self, ui: &mut Ui) {
         let body = self.body(ui);
         let q = self.query(ui);
-        let games: Vec<Game> = self.library.sorted().into_iter().filter(|g| Self::matches(&q, &g.title, &g.system)).cloned().collect();
+        let shelf = self.shelf.clone();
+        let on_shelf = |g: &Game| match &shelf { Shelf::All => true, Shelf::Favourites => g.favourite, Shelf::Collection(c) => g.in_collection(c) };
+        let games: Vec<Game> = self.library.sorted().into_iter().filter(|g| on_shelf(g) && Self::matches(&q, &g.title, &g.system)).cloned().collect();
         let total = self.library.games.len();
         Self::heading(ui, body, "Library", &match (total, q.is_empty()) {
             (1, true) => "1 game".into(), (n, true) => alloc::format!("{n} games"), (_, false) => alloc::format!("{} of {total} games match", games.len()),
         });
+        // Shelves, as Steam's collections, then the library's tools.
+        let bar = ui.group(body, Layout::row().gap(6.0).fill_width());
+        let mut shelves = vec![(Shelf::All, "All Games".to_string()), (Shelf::Favourites, "Favourites".to_string())];
+        for c in self.library.collections() { shelves.push((Shelf::Collection(c.clone()), c)); }
+        for (sh, label) in shelves {
+            let style = if sh == self.shelf { ButtonStyle::Primary } else { ButtonStyle::Flat };
+            self.button(ui, bar, &label, style, Action::Filter(sh));
+        }
+        ui.group(bar, Layout::row().grow(1.0));
+        let n_updatable = self.library.games.iter().filter(|g| !g.is_system() && !g.repo.is_empty()).count();
+        if n_updatable > 0 { self.button(ui, bar, "Check All for Updates", ButtonStyle::Flat, Action::UpdateAll); }
+        self.button(ui, bar, "Storage", ButtonStyle::Flat, Action::Nav(Page::Storage));
         // The last game played, large, first: as Steam's "Continue playing".
         if q.is_empty() {
             if let Some(g) = games.iter().filter(|g| g.last_played_ms > 0 && g.runs == Runs::Here).max_by_key(|g| g.last_played_ms).cloned() {
@@ -395,7 +440,7 @@ impl Sexport {
         }
         if games.is_empty() {
             let empty = ui.card(body, Layout::column().gap(8.0).padding(16.0).fill_width());
-            ui.text(empty, if total == 0 { "No games yet" } else { "No game matches your search" }, TextStyle::Heading);
+            ui.text(empty, if total == 0 { "No games yet" } else if q.is_empty() { "No games on this shelf" } else { "No game matches your search" }, TextStyle::Heading);
             ui.paragraph(empty, "The Catalog lists native PC ports of console games. Graft one and it lands here, ready for its first start.");
             self.button(ui, empty, "Open the Catalog", ButtonStyle::Primary, Action::Nav(Page::Catalog));
             return;
@@ -540,6 +585,33 @@ impl Sexport {
             self.button(ui, tools, "Choose Cover Picture…", ButtonStyle::Flat, Action::Cover(id.into()));
             if !g.is_system() { self.button(ui, tools, "Prune…", ButtonStyle::Flat, Action::Prune(id.into())); }
         }
+        // The game's settings and its files, as Steam's Properties.
+        if let Some(g) = game.as_ref().filter(|g| !g.is_system()) {
+            let card = ui.card(body, Layout::column().gap(8.0).padding(14.0).fill_width());
+            ui.text(card, "Settings", TextStyle::Heading);
+            let sw = ui.switch(card, "Start full screen, without a title bar", g.prefs.fullscreen);
+            self.fullscreen_switch = Some(sw);
+            let row = ui.row(card);
+            let args = if g.prefs.args.is_empty() { "Launch options: none".to_string() } else { alloc::format!("Launch options: {}", short(&g.prefs.args, 60)) };
+            let t = ui.text(row, &args, TextStyle::Body);
+            ui.set_layout(t, Layout::default().grow(1.0));
+            self.button(ui, row, "Change…", ButtonStyle::Flat, Action::Args(id.into()));
+            let row = ui.row(card);
+            let cols = if g.prefs.collections.is_empty() { "Collections: none".to_string() } else { alloc::format!("Collections: {}", g.prefs.collections.join(", ")) };
+            let t = ui.text(row, &cols, TextStyle::Body);
+            ui.set_layout(t, Layout::default().grow(1.0));
+            self.button(ui, row, "Change…", ButtonStyle::Flat, Action::Collections(id.into()));
+            let row = ui.row(card);
+            let (words, bad) = match self.verified.get(id) {
+                None => ("Files: not checked yet. Verify compares them with the list made when the game was grafted.".to_string(), false),
+                Some(Ok(r)) => (alloc::format!("Files: {}", r.words()), !r.ok()),
+                Some(Err(e)) => (alloc::format!("Files: {e}"), true),
+            };
+            let t = ui.text(row, &words, TextStyle::Body);
+            ui.set_layout(t, Layout::default().grow(1.0));
+            self.button(ui, row, "Verify Files", ButtonStyle::Normal, Action::Verify(id.into()));
+            if bad { self.button(ui, row, "Repair", ButtonStyle::Primary, Action::Repair(id.into())); }
+        }
         // About, what it needs, where it came from.
         let left = ui.card(body, Layout::column().gap(8.0).padding(14.0).fill_width());
         ui.text(left, "About", TextStyle::Heading);
@@ -591,6 +663,33 @@ impl Sexport {
                 self.button(ui, row, "Export…", ButtonStyle::Flat, Action::Export);
             }
             self.button(ui, row, "Import…", ButtonStyle::Flat, Action::Import(id.into()));
+        }
+    }
+
+    /// Storage: how much room each game takes, largest first, with its folder and Prune.
+    fn storage_page(&mut self, ui: &mut Ui) {
+        let body = self.body(ui);
+        let Some(rooms) = self.rooms.clone() else {
+            Self::heading(ui, body, "Storage", "Measuring…");
+            return;
+        };
+        let total: u64 = rooms.iter().map(|r| r.total()).sum();
+        Self::heading(ui, body, "Storage", &alloc::format!("{} in {} games", library::size(total), rooms.len()));
+        if rooms.is_empty() { ui.paragraph(body, "Games Sexport grafts, and their save backups, show here with the room they take."); return; }
+        for r in &rooms {
+            let row = ui.card(body, Layout::row().gap(12.0).padding(12.0).fill_width());
+            let col = ui.group(row, Layout::column().gap(4.0).grow(1.0));
+            ui.text(col, &r.title, TextStyle::Heading);
+            let mods = if r.mods > 0 { alloc::format!(" (mods {})", library::size(r.mods)) } else { String::new() };
+            ui.text(col, &alloc::format!("Game files {}{mods} · save backups {}", library::size(r.files), library::size(r.backups)), TextStyle::Caption);
+            let share = if total > 0 { r.total() as f32 / total as f32 } else { 0.0 };
+            let bar = ui.progress(col, Some(share));
+            ui.set_layout(bar, Layout::default().fill_width());
+            ui.set_label(bar, &alloc::format!("{} of all the room games take", r.title));
+            let size = ui.text(row, &library::size(r.total()), TextStyle::Heading);
+            ui.set_layout(size, Layout::default().width(90.0));
+            self.button(ui, row, "Show Files", ButtonStyle::Flat, Action::Folder(r.id.clone()));
+            self.button(ui, row, "Prune…", ButtonStyle::Flat, Action::Prune(r.id.clone()));
         }
     }
 
@@ -733,6 +832,18 @@ impl Sexport {
         self.status_line(ui);
     }
 
+    /// What Verify found for `id`.
+    pub fn set_verify(&mut self, ui: &mut Ui, id: &str, r: Result<Report, String>) {
+        let msg = match &r { Ok(r) => r.words(), Err(e) => e.clone() };
+        self.verified.insert(id.into(), r);
+        if self.page == Page::Game(id.into()) { self.refresh(ui); }
+        self.say(ui, &msg);
+    }
+    /// The Storage page's measures.
+    pub fn set_room(&mut self, ui: &mut Ui, rooms: Vec<Room>) {
+        self.rooms = Some(rooms);
+        if self.page == Page::Storage { self.refresh(ui); }
+    }
     pub fn set_backups(&mut self, ui: &mut Ui, list: Vec<Backup>) {
         if list != self.backups { self.backups = list; if matches!(self.page, Page::Game(_)) { self.refresh(ui); } }
     }
@@ -759,6 +870,7 @@ impl Sexport {
         match &self.page {
             Page::Game(id) if self.library.get(id).is_some_and(|g| !g.is_system()) => vec![Do::Opened(id.clone())],
             Page::Mods(id) => self.load_mods(id),
+            Page::Storage => { self.rooms = None; vec![Do::Storage] }
             _ => Vec::new(),
         }
     }
@@ -844,6 +956,20 @@ impl Sexport {
                 self.asking_mod_prune = Some((d, g, key));
                 Vec::new()
             }
+            Action::UpdateAll => vec![Do::UpdateAll],
+            Action::Filter(sh) => { self.shelf = sh; self.refresh(ui); Vec::new() }
+            Action::Verify(id) => vec![Do::Verify(id)],
+            Action::Repair(id) => vec![Do::Repair(id)],
+            Action::Args(id) => {
+                let now = self.library.get(&id).map(|g| g.prefs.args.clone()).unwrap_or_default();
+                self.asking_args = Some((ui.prompt("Launch Options", "Words given to the game when it starts, as its documentation lists them (for example --no-intro):", &now), id));
+                Vec::new()
+            }
+            Action::Collections(id) => {
+                let now = self.library.get(&id).map(|g| g.prefs.collections.join(", ")).unwrap_or_default();
+                self.asking_collections = Some((ui.prompt("Collections", "The collections this game is in, separated by commas. A new name makes a new collection:", &now), id));
+                Vec::new()
+            }
             Action::Add => { self.asking_repo = Some(ui.prompt("Add a Game from GitHub", "The project's GitHub address or owner/name, for example Zelda64Recomp/Zelda64Recomp:", "")); Vec::new() }
         }
     }
@@ -854,6 +980,9 @@ impl Sexport {
             ("sexport.library", _) => self.open(ui, Page::Library),
             ("sexport.catalog", _) => self.open(ui, Page::Catalog),
             ("sexport.downloads", _) => self.open(ui, Page::Downloads),
+            ("sexport.storage", _) => self.open(ui, Page::Storage),
+            ("sexport.updateall", _) => vec![Do::UpdateAll],
+            ("sexport.verify", Some(id)) => vec![Do::Verify(id)],
             ("sexport.find", _) => { ui.focus(Some(self.search)); Vec::new() }
             ("sexport.add", _) => self.act(ui, Action::Add),
             ("sexport.quit", _) => vec![Do::Quit],
@@ -890,6 +1019,11 @@ impl Sexport {
                 if let Some(g) = self.library.get_mut(&gid) { g.favourite = *on; }
                 ui.commands.set_checked("sexport.favourite", *on);
                 self.fill_side(ui);
+                vec![Do::SaveLibrary]
+            }
+            Response::Toggled(id, on) if Some(*id) == self.fullscreen_switch => {
+                let Some(gid) = self.game_id() else { return Vec::new() };
+                if let Some(g) = self.library.get_mut(&gid) { g.prefs.fullscreen = *on; }
                 vec![Do::SaveLibrary]
             }
             Response::Toggled(id, on) if self.mod_switches.iter().any(|(s, _)| s == id) => {
@@ -942,6 +1076,29 @@ impl Sexport {
                         return vec![Do::AddMod { game, link: t.trim().into() }];
                     }
                 }
+                if let Some((dd, id)) = self.asking_args.take() {
+                    if dd != *d { self.asking_args = Some((dd, id)); }
+                    else {
+                        let DialogValue::Text(t) = v else { return Vec::new() };
+                        let clean: String = t.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(400).collect();
+                        if let Some(g) = self.library.get_mut(&id) { g.prefs.args = clean; }
+                        self.refresh(ui);
+                        return vec![Do::SaveLibrary];
+                    }
+                }
+                if let Some((dd, id)) = self.asking_collections.take() {
+                    if dd != *d { self.asking_collections = Some((dd, id)); }
+                    else {
+                        let DialogValue::Text(t) = v else { return Vec::new() };
+                        let mut names: Vec<String> = Vec::new();
+                        for n in t.split(',').filter_map(library::collection_name) { if !names.contains(&n) && names.len() < 16 { names.push(n); } }
+                        if let Some(g) = self.library.get_mut(&id) { g.prefs.collections = names; }
+                        // A shelf whose last game left it goes back to all games.
+                        if let Shelf::Collection(c) = &self.shelf { if !self.library.games.iter().any(|g| g.in_collection(c)) { self.shelf = Shelf::All; } }
+                        self.refresh(ui);
+                        return vec![Do::SaveLibrary];
+                    }
+                }
                 if let Some((dd, game, key)) = self.asking_mod_prune.take() {
                     if dd == *d { return if *v == DialogValue::Button(0) { vec![Do::PruneMod { game, key }] } else { Vec::new() }; }
                     self.asking_mod_prune = Some((dd, game, key));
@@ -971,6 +1128,7 @@ impl Sexport {
     pub fn asking(&self) -> Option<DialogId> {
         self.asking_repo.or(self.asking_prune.as_ref().map(|a| a.0)).or(self.asking_restore.as_ref().map(|a| a.0))
             .or(self.asking_mod_link.as_ref().map(|a| a.0)).or(self.asking_mod_prune.as_ref().map(|a| a.0))
+            .or(self.asking_args.as_ref().map(|a| a.0)).or(self.asking_collections.as_ref().map(|a| a.0))
     }
     /// The text of the status bar, for gates.
     pub fn status_text<'a>(&self, ui: &'a Ui) -> &'a str { ui.text_of(self.status) }

@@ -171,6 +171,12 @@ impl Job {
     pub fn game(&self) -> &str { match &self.target { Target::Game => &self.id, Target::Mod { game, .. } | Target::ModList { game, .. } => game } }
     /// The most a whole reply may be.
     pub fn fetch_max(&self) -> usize { if matches!(self.target, Target::ModList { .. }) { mods::LIST_MAX } else { API_MAX } }
+    /// Grafts version `tag` of a game again (Repair), over its files.
+    pub fn repair(id: &str, title: &str, repo: &str, tag: &str, now_ms: u64) -> Job {
+        let mut j = Job::new(id, title, repo, now_ms);
+        j.url = release::tag_url(repo, tag);
+        j
+    }
     /// An update check for a game grafted at `version`.
     pub fn update(id: &str, title: &str, repo: &str, version: &str, now_ms: u64) -> Job {
         let mut j = Job::new(id, title, repo, now_ms);

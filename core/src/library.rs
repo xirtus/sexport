@@ -77,6 +77,28 @@ pub struct Game {
     pub played_ms: u64,
     pub last_played_ms: u64,
     pub favourite: bool,
+    /// The person's settings for this game.
+    pub prefs: Prefs,
+}
+
+/// Per-game settings, as Steam's game Properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefs {
+    /// Start without a title bar, filling the screen.
+    pub fullscreen: bool,
+    /// Words given to the game's program when it starts.
+    pub args: String,
+    /// The person's collections this game is in.
+    pub collections: Vec<String>,
+}
+impl Default for Prefs {
+    fn default() -> Prefs { Prefs { fullscreen: true, args: String::new(), collections: Vec::new() } }
+}
+
+/// A collection name: what the person typed, trimmed, without commas or line breaks.
+pub fn collection_name(s: &str) -> Option<String> {
+    let t: String = s.chars().filter(|c| *c != ',' && !c.is_control()).collect::<String>().trim().chars().take(40).collect();
+    (!t.is_empty()).then_some(t)
 }
 
 impl Game {
@@ -88,8 +110,9 @@ impl Game {
     pub fn system(port: &crate::catalog::Port) -> Game {
         Game { id: port.id.into(), title: port.title.into(), repo: String::new(), system: port.system.into(), version: "SexOS".into(), asset: String::new(),
             runs: Runs::Here, program: port.program.into(), saves: "saves".into(), sha256: String::new(), checked: Checked::System, size: 0,
-            added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false }
+            added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false, prefs: Prefs::default() }
     }
+    pub fn in_collection(&self, name: &str) -> bool { self.prefs.collections.iter().any(|c| c == name) }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,10 +124,17 @@ fn clean(v: &str) -> String { v.chars().map(|c| if c == '\n' || c == '\r' { ' ' 
 impl Library {
     pub fn get(&self, id: &str) -> Option<&Game> { self.games.iter().find(|g| g.id == id) }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Game> { self.games.iter_mut().find(|g| g.id == id) }
-    /// Adds the game or replaces the one with its id, keeping play time and favourite.
+    /// Every collection any game is in, by name.
+    pub fn collections(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.games.iter().flat_map(|g| g.prefs.collections.iter().cloned()).collect();
+        v.sort_by_key(|c| c.to_lowercase());
+        v.dedup();
+        v
+    }
+    /// Adds the game or replaces the one with its id, keeping play time, favourite and settings.
     pub fn put(&mut self, mut g: Game) {
         match self.get_mut(&g.id) {
-            Some(old) => { g.played_ms = old.played_ms; g.last_played_ms = old.last_played_ms; g.favourite = old.favourite; *old = g; }
+            Some(old) => { g.played_ms = old.played_ms; g.last_played_ms = old.last_played_ms; g.favourite = old.favourite; g.prefs = core::mem::take(&mut old.prefs); *old = g; }
             None => self.games.push(g),
         }
     }
@@ -128,14 +158,15 @@ impl Library {
     pub fn to_text(&self) -> String {
         let mut s = String::from("# Sexport library. One [game] per grafted game, one [mod] per mod.\n");
         for g in &self.games {
-            let lines: [(&str, String); 17] = [
+            let lines: [(&str, String); 20] = [
                 ("id", g.id.clone()), ("title", g.title.clone()), ("repo", g.repo.clone()), ("system", g.system.clone()),
                 ("version", g.version.clone()), ("asset", g.asset.clone()),
                 ("runs", match g.runs { Runs::Here => "here", Runs::Crossdress => "crossdress" }.into()),
                 ("program", g.program.clone()), ("saves", g.saves.clone()), ("sha256", g.sha256.clone()),
                 ("checked", g.checked.word().into()), ("size", g.size.to_string()), ("added", g.added_ms.to_string()),
                 ("played", g.played_ms.to_string()), ("last", g.last_played_ms.to_string()),
-                ("favourite", (g.favourite as u8).to_string()), ("end", String::new()),
+                ("favourite", (g.favourite as u8).to_string()), ("fullscreen", (g.prefs.fullscreen as u8).to_string()),
+                ("args", g.prefs.args.clone()), ("collections", g.prefs.collections.join(",")), ("end", String::new()),
             ];
             s.push_str("\n[game]\n");
             for (k, v) in lines.iter().filter(|(k, _)| *k != "end") { s.push_str(k); s.push('='); s.push_str(&clean(v)); s.push('\n'); }
@@ -150,7 +181,7 @@ impl Library {
         let mut cur: Option<Game> = None;
         let blank = || Game { id: String::new(), title: String::new(), repo: String::new(), system: String::new(), version: String::new(), asset: String::new(),
             runs: Runs::Crossdress, program: String::new(), saves: "saves".into(), sha256: String::new(), checked: Checked::Unchecked, size: 0,
-            added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false };
+            added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false, prefs: Prefs::default() };
         for line in text.lines().map(str::trim) {
             if line.starts_with('[') { if let Some(g) = cur.take() { games.push(g); } if line == "[game]" { cur = Some(blank()); } continue; }
             let (Some(g), Some((k, v))) = (cur.as_mut(), line.split_once('=')) else { continue };
@@ -162,6 +193,8 @@ impl Library {
                 "program" => g.program = v.into(), "saves" => g.saves = v.into(), "sha256" => g.sha256 = v.into(),
                 "checked" => g.checked = Checked::from_word(v), "size" => g.size = n(), "added" => g.added_ms = n(),
                 "played" => g.played_ms = n(), "last" => g.last_played_ms = n(), "favourite" => g.favourite = v == "1",
+                "fullscreen" => g.prefs.fullscreen = v != "0", "args" => g.prefs.args = v.into(),
+                "collections" => g.prefs.collections = v.split(',').filter_map(collection_name).collect(),
                 _ => {}
             }
         }
@@ -228,10 +261,17 @@ mod tests {
         lib.put(g.clone());
         let mut z = g.clone();
         z.id = "zelda64recomp".into(); z.title = "Zelda\n64".into(); z.runs = Runs::Crossdress; z.checked = Checked::GitHub; z.favourite = true;
+        z.prefs = Prefs { fullscreen: false, args: "--no-intro".into(), collections: vec!["N64".into(), "Zelda, all".into()] };
         lib.put(z);
         let back = Library::parse(&lib.to_text());
         assert_eq!(back.games.len(), 2);
         assert_eq!(back.get("zelda64recomp").unwrap().title, "Zelda 64");
+        let zp = &back.get("zelda64recomp").unwrap().prefs;
+        assert_eq!((zp.fullscreen, zp.args.as_str()), (false, "--no-intro"));
+        // A comma inside a name splits it: names are made with `collection_name`, which drops commas.
+        assert_eq!(zp.collections, ["N64", "Zelda", "all"]);
+        assert_eq!(back.collections(), ["all", "N64", "Zelda"]);
+        assert!(back.get("driftspark").unwrap().prefs.fullscreen);
         assert_eq!(back.get("driftspark").unwrap(), &g);
         assert_eq!(back.sorted()[0].id, "zelda64recomp");
         // Replacing keeps play time.

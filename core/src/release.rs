@@ -34,6 +34,11 @@ pub struct Release {
 
 /// The API address of a repository's newest release.
 pub fn latest_url(repo: &str) -> String { alloc::format!("https://api.github.com/repos/{repo}/releases/latest") }
+/// The API address of one release of a repository, by its tag.
+pub fn tag_url(repo: &str, tag: &str) -> String {
+    let tag: String = tag.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') { (b as char).into() } else { alloc::format!("%{b:02X}") }).collect();
+    alloc::format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")
+}
 /// The API address of a repository's releases, newest first.
 pub fn list_url(repo: &str) -> String { alloc::format!("https://api.github.com/repos/{repo}/releases?per_page=10") }
 

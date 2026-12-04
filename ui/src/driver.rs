@@ -15,7 +15,7 @@ use crate::disk::{self, Disk};
 use crate::job::{self, Job, Step, Target, Want};
 use crate::library::{self, Game, Runs};
 use crate::release::Build;
-use crate::{mods, saves, unpack, verify};
+use crate::{files, mods, saves, unpack, verify};
 
 /// One piece of news from a network exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,9 +273,15 @@ impl Driver {
             id: j.id.clone(), title: u.title.clone().filter(|_| port.is_none()).unwrap_or(j.title.clone()), repo: j.repo.clone(),
             system: port.map_or(String::new(), |p| p.system.into()), version: j.version().into(), asset: name,
             runs: if choice.build == Build::SexOs { Runs::Here } else { Runs::Crossdress }, program, saves: u.saves.clone().unwrap_or("saves".into()),
-            sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: u.bytes, added_ms: p.civil_ms(), played_ms: 0, last_played_ms: 0, favourite: false,
+            sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: u.bytes, added_ms: p.civil_ms(), played_ms: 0, last_played_ms: 0, favourite: false, prefs: Default::default(),
         };
         let _ = disk::mkdirs(p.disk(), &g.saves_folder());
+        // The list Verify checks against later.
+        match files::record(p.disk(), &g) {
+            Ok(n) => p.log(&alloc::format!("[sexport.files] id={} files={n}", g.id)),
+            Err(e) => p.log(&alloc::format!("[sexport.files.failed] id={} {e}", g.id)),
+        }
+        self.s.verified.remove(&g.id);
         self.s.library.put(g);
         self.save_library(p);
         if let Some(j) = self.job() { j.unpacked(Ok(())); }
@@ -433,6 +439,7 @@ impl Driver {
                     Ok(()) => {
                         self.s.library.remove(&id);
                         self.save_library(p);
+                        let _ = p.disk().remove(&files::manifest_path(&id));
                         let _ = p.disk().remove(&disk::join(library::COVERS, &id));
                         self.s.open(ui, Page::Library);
                         self.s.say(ui, &alloc::format!("Pruned {}; its saves stay backed up", g.title));
@@ -477,6 +484,32 @@ impl Driver {
                 if !p.show_folder(&f) { self.s.say(ui, &alloc::format!("The game's files are in {f}")); }
             }
             Do::Opened(id) => self.list_backups(ui, p, &id),
+            Do::UpdateAll => {
+                let games: Vec<String> = self.s.library.games.iter().filter(|g| !g.is_system() && !g.repo.is_empty()).map(|g| g.id.clone()).collect();
+                let mods: Vec<(String, String)> = self.s.library.mods.iter().filter(|m| !matches!(m.source, mods::Source::Url(_))).map(|m| (m.game.clone(), m.key.clone())).collect();
+                p.log(&alloc::format!("[sexport.updateall] games={} mods={}", games.len(), mods.len()));
+                for id in games { self.act(ui, p, Do::Update(id)); }
+                for (game, key) in mods { self.act(ui, p, Do::UpdateMod { game, key }); }
+                self.s.say(ui, "Checking every game and mod for updates…");
+            }
+            Do::Verify(id) => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                if self.s.queue.busy(&id) { self.s.say(ui, "Wait for the download to finish, then verify"); return false; }
+                let r = files::check(p.disk(), &g);
+                p.log(&alloc::format!("[sexport.verify] id={id} ok={} {}", r.as_ref().is_ok_and(|r| r.ok()) as u8, r.as_ref().map(|r| r.words()).unwrap_or_else(|e| e.clone())));
+                self.s.set_verify(ui, &id, r);
+            }
+            Do::Repair(id) => {
+                let Some(g) = self.s.library.get(&id).cloned() else { return false };
+                if g.repo.is_empty() || self.s.queue.busy(&id) { return false; }
+                self.s.queue.add(Job::repair(&id, &g.title, &g.repo, &g.version, p.ticks_ms()));
+                self.s.say(ui, &alloc::format!("Repairing {}: grafting {} again…", g.title, g.version));
+                self.s.jobs_changed(ui, true);
+            }
+            Do::Storage => {
+                let rooms = files::room(p.disk(), &self.s.library);
+                self.s.set_room(ui, rooms);
+            }
             Do::SaveLibrary => self.save_library(p),
             Do::Quit => return true,
             Do::LoadMods(game) => {
